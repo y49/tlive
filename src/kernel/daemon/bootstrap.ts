@@ -1,12 +1,12 @@
 // src/kernel/daemon/bootstrap.ts
-import { join, dirname } from 'node:path';
+import { join, dirname, basename } from 'node:path';
 import { mkdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { startIpcServer, type IpcServer } from '../ipc/server.js';
 import { daemonSocketPath } from '../ipc/client.js';
 import { PermissionRouter, type PermChat } from './permission-router.js';
 import { decide as policyDecide, type PolicyState } from '../permission/policy-engine.js';
-import { renderApprovalCard, summarizeToolCall } from '../permission/approval-renderer.js';
+import { maskSecrets, renderApprovalCard, summarizeToolCall } from '../permission/approval-renderer.js';
 import { parseAskBatch, renderAskBody, askButtons, extractAskAnswer, type AskBatch } from '../permission/ask-renderer.js';
 import { AskFlow } from './ask-flow.js';
 import type { AskContext } from './permission-router.js';
@@ -27,7 +27,7 @@ import { ensureCodexAppServer, codexAppServerSockPath } from '../codex/spawn.js'
 import { connectCodexRpc, type CodexRpc, type CodexRpcEvents } from '../codex/rpc.js';
 import { startCompanion, failureText, resumeFailureText, type Companion, type TurnOutcome } from '../codex/companion.js';
 import { excerptForCard } from './excerpt.js';
-import { TURN_FINISHED_SENTINEL, effectiveMode, type ShimMode } from '../hook/normalizer.js';
+import { TURN_FINISHED_SENTINEL, effectiveMode, type ShimMode, type HookVendor } from '../hook/normalizer.js';
 import { writeMode } from '../config/mode.js';
 import { wasNotifyExplained, markNotifyExplained } from '../config/state.js';
 import { renderWaiting, type WaitingEvent, type Lang } from './waiting-notice.js';
@@ -142,10 +142,7 @@ export function makeCodexResumeHandler(deps: {
         deps.events.broadcast({ type: 'session-upsert', session: deps.sessions.upsert({ key, cwd: key, status: 'idle' }) });
         return;
       }
-      if (!(await deps.gracePassed(key))) {
-        deps.events.broadcast({ type: 'session-upsert', session: deps.sessions.upsert({ key, cwd: key, status: 'active' }) });
-        return;
-      }
+      if (!(await deps.gracePassed(key))) return;
       // Above the fast-null return on purpose, same as the Claude Code path:
       // "nobody can answer" is true of IM and the dashboard and false of the
       // desktop, which answers nothing — it points.
@@ -196,8 +193,12 @@ export function clampPermissionTimeout(timeoutSec: number | undefined): number {
  *  用 cwd 当 key 会让同目录的两个会话共享一条记录 —— 后者的 continueId
  *  会覆盖前者,前者的续跑卡就此失联(真 bug)。
  *  cwd 仍作为 registry 的字段传入,label = basename(cwd) 因此仍是项目名。 */
-export const resolveKey = (sessionId: string, cwd: string, wrappedId?: string): string =>
-  wrappedId ?? (sessionId || cwd);
+export function resolveKey(sessionId: string, cwd: string, wrappedId?: string, vendor?: HookVendor): string {
+  if (wrappedId) return wrappedId;
+  // 宿主间的 ID 不保证唯一。没有会话 ID 时也按来源隔离，避免同目录互相取消。
+  if (!vendor || vendor === 'claude') return sessionId || cwd;
+  return `hook:${vendor}:${sessionId ? 'id:' + sessionId : 'cwd:' + cwd}`;
+}
 
 /** OS locale → notification language (see waiting-notice.ts's `Lang` doc for
  *  why this is the one place the project ships non-English strings). POSIX precedence:
@@ -227,6 +228,24 @@ export function buildContinueCardBody(lastMessage: string): string {
   // Quote-reply is the continue path (the on-card input box was removed) — the
   // hint spells it out because quote-reply is not obvious, esp. on Feishu.
   return `\n${quote}*Reply to this message to continue.*`;
+}
+
+/** 非阻塞纯通知卡 body(用于 Codex / Antigravity hooks 的 fireAndForget Stop):
+ *  展示最后一句摘录,不附带误导性的"Reply to this message to continue."提示。 */
+export function buildNotifyOnlyCardBody(lastMessage: string, turnEnded = false): string {
+  // 先脱敏再截取首尾，否则凭据的前缀可能已被丢弃。
+  const ex = excerptForCard(maskSecrets(lastMessage));
+  if (!ex) return turnEnded ? '\nTurn ended.' : '\nTurn completed.';
+  const quote = ex.split('\n').map((l) => `>! ${l}`).join('\n');
+  return `\n${quote}`;
+}
+
+/** 为非 Claude vendor 生成带来源前缀的会话标签,便于在飞书中一眼区分来源。 */
+export function vendorLabel(cwd: string, vendor?: HookVendor): string | undefined {
+  if (!vendor || vendor === 'claude') return undefined;
+  const prefix = vendor === 'codex' ? '[Codex]' : '[Antigravity]';
+  const base = basename(cwd) || cwd;
+  return `${prefix} ${base}`;
 }
 
 /** One structured line per diagnostic event, on the daemon's stdout (captured to
@@ -273,7 +292,6 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
   let muted = false;
   const policyState: PolicyState = {
     trustUntilRevoked: false,
-    allowTools: new Set<string>(),
     // Absent = off. Anything auto-allowed here removes a dialog CC was about to
     // show (PermissionRequest fires only on the ask path), so opting in is the
     // user's call — see policy-engine's READ_ONLY_TOOLS note.
@@ -482,17 +500,31 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
     return label ? `${label} · ` : '';
   };
 
+  // 两种宿主均可能没有 PID 或结束事件。只为它们启用空闲回收。
+  const vendorHooks = new Set<string>();
+  const ensureVendorLabel = (key: string, cwd: string, vendor?: HookVendor): void => {
+    const label = vendorLabel(cwd, vendor);
+    if (!label) return;
+    const cur = sessions.get(key);
+    if (cur?.kind === 'wrapped') return;
+    vendorHooks.add(key);
+    if (cur?.label !== label) {
+      sessions.upsert({ key, cwd, label });
+    }
+  };
+
   const sendToChat = async (
     target: PermChat,
-    msg: { title?: string; body?: string; text?: string; requestId?: string; toolName?: string; cwd?: string; ask?: AskContext; agentId?: string; buttons?: Array<{ id: string; label: string }>; onSent?: (s: { channel: string; messageId: string }) => void },
+    msg: { title?: string; body?: string; text?: string; requestId?: string; toolName?: string; cwd?: string; ask?: AskContext; agentId?: string; syncOnly?: boolean; buttons?: Array<{ id: string; label: string }>; onSent?: (s: { channel: string; messageId: string }) => void },
   ): Promise<void> => {
     const adapter = (opts.imAdapters ?? []).find((a) => a.channel === target.channel);
-    if (!adapter) return;
+    if (!adapter) throw new Error('adapter-unavailable');
     const tag = sessionTag(msg.cwd);
     let sent: { messageId: string };
     if (msg.text !== undefined) {
       const text = `${tag}${msg.text}`;
       sent = await adapter.send({ kind: 'text', text });
+      if (!sent.messageId?.trim()) throw new Error('missing-message-id');
     } else {
       // A HELD sub-agent card (agentId present) has no parallel terminal dialog
       // while it's held — unlike a main-session card, answering remotely is the
@@ -517,18 +549,25 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
         // sub-agents at all.
         ...(msg.buttons ? { buttons: msg.buttons } : msg.requestId ? { buttons: msg.ask
           ? askButtons(msg.requestId, msg.ask.batch, 0, [])
+          : permissionRouter.requiresLocalReview(msg.requestId)
+          ? [
+              { id: `deny:${msg.requestId}`, label: 'Deny' },
+              { id: `handback:${msg.requestId}`, label: 'Answer at the terminal instead' },
+            ]
           : [
               { id: `approve:${msg.requestId}`, label: 'Allow' },
               { id: `deny:${msg.requestId}`, label: 'Deny' },
               // Payload is requestId-only — the tool name goes in the LABEL, not
               // the callback data, which Telegram caps at 64 bytes and over which
               // it rejects the entire card. The daemon resolves the name from the
-              // pending request (permissionRouter.toolNameFor).
-              ...(msg.toolName ? [{ id: `allowtool:${msg.requestId}`, label: `Always allow ${msg.toolName}` }] : []),
-              { id: `pause:${msg.requestId}`, label: 'Pause approvals' },
+              // pending request (permissionRouter.answerAlways).
+              ...(msg.toolName && permissionRouter.canGrant(msg.requestId) ? [{ id: `allowtool:${msg.requestId}`, label: `Allow ${msg.toolName} in tlive this session` }] : []),
+              { id: `pause:${msg.requestId}`, label: 'Pause tlive approvals for all agents' },
               ...(msg.agentId ? [
                 { id: `handback:${msg.requestId}`, label: 'Answer at the terminal instead' },
                 { id: 'mode:full', label: 'Stop holding sub-agents' },
+              ] : msg.syncOnly ? [
+                { id: `handback:${msg.requestId}`, label: 'Answer at the terminal instead' },
               ] : []),
             ],
         } : {}),
@@ -547,7 +586,13 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
           };
         })() : {}),
       });
+      if (!sent.messageId?.trim()) throw new Error('missing-message-id');
       if (msg.requestId) {
+        // 审批可能在网络返回前被交还、取消或从别处作答。迟到的卡不能重新注册。
+        if (!permissionRouter.isPending(msg.requestId)) {
+          await editQueue.enqueue(msg.requestId, () => adapter.edit(sent.messageId, { kind: 'card', title: `Closed · ${title ?? ''}`, body }));
+          return;
+        }
         const list = sentCards.get(msg.requestId) ?? [];
         list.push({ channel: target.channel, messageId: sent.messageId, title: title ?? '', body, tag });
         sentCards.set(msg.requestId, list);
@@ -557,6 +602,13 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
     // Reported rather than returned: the return type is part of the router's dep
     // contract (Promise<void>), and only this one caller needs the id back.
     msg.onSent?.({ channel: target.channel, messageId: sent.messageId });
+  };
+
+  // 通知互相独立。审批则必须将失败传回路由，由路由判断还有没有作答入口。
+  const sendNotice = (target: PermChat, msg: Parameters<typeof sendToChat>[1]): void => {
+    void sendToChat(target, msg).catch(() => {
+      logJson('notify.undelivered', { channel: target.channel, key: msg.cwd, reason: 'send-failed' });
+    });
   };
 
   /** Sub-agent pass-through notices, so each can retire itself when that
@@ -590,7 +642,7 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
     const { title, body } = renderWaiting(e, lang);
     logJson('desktop.notify', { kind: e.kind, key: e.key });
     opts.onLog?.('desktop.notify', { kind: e.kind, key: e.key });
-    void desktop.notify(title, body);
+    void desktop.notify(title, body).catch(() => logJson('notify.undelivered', { channel: 'desktop', key: e.key }));
   };
 
   /** The sub-agent's tool ran, so its dialog was answered at the keyboard. Mark
@@ -638,6 +690,12 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
    *  be able to reset what tlive has already reported about it. Everything
    *  else here is idempotent and runs either way. */
   const retireGoneSession = (key: string, cwd: string, sessionId?: string, verified = false): void => {
+    permissionRouter.clearGrants(key);
+    if (vendorHooks.delete(key)) {
+      permissionRouter.cancel({ key, sessionId });
+      cancelDeathReport(key);
+      endDeathEpisode(key);
+    }
     clearLocalPrompt(key, sessionId, cwd);
     // A session that is gone announces nothing — there is nobody to call back.
     // The pending DEATH report is deliberately not cancelled here: see
@@ -653,6 +711,15 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
   // replies still route to.
   const sweeper = setInterval(() => {
     const before = new Map(sessions.list().map((s) => [s.id, s.cwd]));
+    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+    for (const key of vendorHooks) {
+      const s = sessions.get(key);
+      if (!s || s.kind === 'wrapped') { vendorHooks.delete(key); continue; }
+      if (s.pid || s.lastActivityAt > cutoff || permissionRouter.hasPendingFor({ key }) || continueGrace.has(key) || pendingDeath.has(key)) continue;
+      retireGoneSession(key, s.cwd, undefined, true);
+      sessions.remove(key);
+      events.broadcast({ type: 'session-remove', id: key });
+    }
     for (const f of sweepDeadSessions(sessions, pidAlive)) {
       events.broadcast(f);
       if (f.type === 'session-remove') retireGoneSession(f.id, before.get(f.id) ?? '', undefined, true);
@@ -662,6 +729,8 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
 
   const OUTCOME: Record<string, string> = { allow: 'Allowed', deny: 'Denied', defer: 'Timed out', local: 'Answered in terminal', gone: 'Session ended', handback: 'Handed back to the terminal' };
 
+  // 看板每个会话只有一个展示位，保留被后续请求暂时遮住的同步卡片。
+  const syncViews = new Map<string, { key: string; pending: NonNullable<SessionView['pending']> }>();
   const permissionRouter = new PermissionRouter({
     configuredChats,
     sendToChat: (t, card) => sendToChat(t, card),
@@ -687,7 +756,7 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
         // several questions, and the answer is built by spreading that input.
         if (batch) return { ...renderAskBody(batch, 0), ask: { batch, input: req.input } };
       }
-      return renderApprovalCard({ toolName: req.toolName, input: req.input });
+      return renderApprovalCard(req);
     },
     graceSec: () => Math.max(cfg.approvals?.approvalGraceSec ?? 10, 0),
     // Sub-agents pass through on 'full' (tlive transparent — no tlive-introduced
@@ -764,7 +833,7 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
         }
       }
     },
-    onPending: ({ key, cwd, requestId, title, body, toolName, input, ask }) => {
+    onPending: ({ key, cwd, requestId, title, body, toolName, input, ask, syncOnly }) => {
       // A permission request can be the FIRST thing the daemon ever hears
       // about this session (e.g. right after a daemon restart) — register it
       // before the notification below renders a `sessionLabel(key)` label, same
@@ -795,10 +864,15 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
       // requestIds in onAction below (a deny would feed the agent a bogus
       // "Denied via tlive" answer to its own question — the reason ask cards
       // used to be hidden from the web entirely).
-      events.broadcast({ type: 'session-upsert', session: sessions.upsert({ key, cwd, status: 'waiting-approval', pending: {
-        requestId, title, body, toolName, seenAt: Date.now(),
+      const pending = {
+        requestId, title, body, seenAt: Date.now(),
+        ...(permissionRouter.canGrant(requestId) ? { toolName } : {}),
+        ...(permissionRouter.requiresLocalReview(requestId) ? { localReview: true } : {}),
+        ...(syncOnly ? { syncOnly: true } : {}),
         ...(ask ? { ask: askView(ask.batch, 0) } : {}),
-      } }) });
+      };
+      if (syncOnly) syncViews.set(requestId, { key, pending });
+      events.broadcast({ type: 'session-upsert', session: sessions.upsert({ key, cwd, status: 'waiting-approval', pending }) });
     },
     onResolved: ({ key, cwd, requestId, decision, message, updatedInput }) => {
       // A permission_prompt that raced ahead of this request's registration
@@ -810,12 +884,15 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
       localPrompts.clear({ key });
       askFlow.end(requestId); askOwner.delete(requestId); // no leak — covers defer/timeout/local-answer paths that skip asksubmit:/askskip: entirely
       const isAsk = askRequestIds.delete(requestId); // true only for an AskUserQuestion card (Minor 4)
-      // Only touch the session view if THIS request still owns the pending slot —
-      // with two concurrent approvals on one key, resolving A must not wipe B's
-      // indicator (registry holds a single pending; B's card/router entry live on).
+      syncViews.delete(requestId);
       if (sessions.get(key)?.pending?.requestId === requestId) {
-        // Non-approved outcomes (deny/defer) leave the session idle; only allow → active.
-        events.broadcast({ type: 'session-upsert', session: sessions.upsert({ key, cwd, status: decision === 'allow' ? 'active' : 'idle', pending: null }) });
+        // 只恢复路由仍持有的请求。整轮取消时，其他卡片可能也已结算，回调尚未运行。
+        let pending: SessionView['pending'] | null = null;
+        for (const [id, view] of syncViews) {
+          if (view.key === key && permissionRouter.isPending(id)) pending = view.pending;
+        }
+        const status = pending ? 'waiting-approval' : decision === 'allow' ? 'active' : 'idle';
+        events.broadcast({ type: 'session-upsert', session: sessions.upsert({ key, cwd, status, pending }) });
       }
       // Rewrite the IM cards to their outcome (buttons removed) — no zombie cards.
       const cards = sentCards.get(requestId);
@@ -940,7 +1017,7 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
     for (const t of configuredChats()) {
       // requestId 不进显示文本:回复路由走 replyToMessageId,不解析正文。
       const raw = req.context === TURN_FINISHED_SENTINEL ? '' : req.context;
-      void sendToChat(t, {
+      sendNotice(t, {
         title: 'Turn finished',
         body: buildContinueCardBody(raw),
         cwd: req.cwd,
@@ -1054,9 +1131,9 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
       // the third reason: this surface had already said it.
       logJson('notify.death', { key, resumed: false, desktop: rang, muted: silenced, delivered: fresh, repeats });
       if (!fresh) return;
-      const body = message.startsWith('⚠️') ? message : `⚠️ ${message}`;
+      const body = maskSecrets(message.startsWith('⚠️') ? message : `⚠️ ${message}`);
       // cwd carries the resolved KEY so the label tag + reply-routing map are consistent.
-      void Promise.all(configuredChats().map((t) => sendToChat(t, { text: body, cwd: key }))).catch(() => undefined);
+      for (const target of configuredChats()) sendNotice(target, { text: body, cwd: key });
     }, graceSec * 1000);
     timer.unref();
     pendingDeath.set(key, { text, message, timer, repeats });
@@ -1124,7 +1201,7 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
         // UserPromptSubmit — and `session-end` is an archived thread. Item and
         // turn level events are the finished turn talking, not the user.
         if (ev.event === 'prompt') cancelTurnAnnouncement(key);
-        else if (ev.event === 'session-end') cancelContinueCard(key);
+        else if (ev.event === 'session-end') retireGoneSession(key, ev.cwd, ev.sessionId);
         events.broadcast(applyMonitorEvent(sessions, ev, key));
       },
       onResumePrompt: onCodexResumePrompt,
@@ -1154,19 +1231,23 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
     codexResume = (threadId, input) => codexCompanion!.resume(threadId, input);
   };
 
-  const custody = await ensureAppServer({
-    logPath: join(opts.home, 'codex-appserver.log'),
-    // Logged, not just stored: diagnosing a silent companion used to mean
-    // reading `connect failed` spam and guessing, because custody itself left
-    // no trace of whether it had adopted an app-server, started one, or given
-    // up on both.
-    onStateChange: (s) => {
-      codexState = s;
-      logJson('codex.appserver', { state: s });
-      if (s === 'running') startCodexCompanion();
-    },
-  }).catch(() => null);
+  const companionDisabled = cfg.codex?.companion === false;
+  const custody = companionDisabled
+    ? null
+    : await ensureAppServer({
+        logPath: join(opts.home, 'codex-appserver.log'),
+        // Logged, not just stored: diagnosing a silent companion used to mean
+        // reading `connect failed` spam and guessing, because custody itself left
+        // no trace of whether it had adopted an app-server, started one, or given
+        // up on both.
+        onStateChange: (s) => {
+          codexState = s;
+          logJson('codex.appserver', { state: s });
+          if (s === 'running') startCodexCompanion();
+        },
+      }).catch(() => null);
   if (custody) logJson('codex.appserver', { adopted: custody.adopted });
+  else if (companionDisabled) logJson('codex.appserver', { state: 'off', reason: 'disabled' });
   // win32 is the only outcome with no custody at all, and the only one nothing
   // retries out of: `codex app-server` is not wired up there.
   else logJson('codex.appserver', { state: 'off', reason: 'win32' });
@@ -1183,8 +1264,9 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
           console.log(`[web] generic approve on an ask card ignored: requestId=${action.requestId}`);
           return;
         }
-        if (action.approved && action.alwaysAllowTool) policyState.allowTools?.add(action.alwaysAllowTool);
-        const hit = permissionRouter.answer(action.requestId, action.approved);
+        const hit = action.approved && action.alwaysAllowTool
+          ? permissionRouter.answerAlways(action.requestId)
+          : permissionRouter.answer(action.requestId, action.approved);
         if (!hit) {
           // 同 IM 卡:daemon 重启后 dashboard 也可能残留旧的 pending 按钮
           // (reconcile() 通常会先一步清掉,但重连竞态下点击仍可能先到达)。
@@ -1195,6 +1277,9 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
         }
         return;
       }
+      case 'handback':
+        permissionRouter.handBack(action.requestId);
+        return;
       case 'ask': {
         // AskUserQuestion from the dashboard — the SAME flow the IM buttons
         // drive, so a multi-question batch advances identically whichever
@@ -1276,7 +1361,10 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
   const runtimeSet = (key: RuntimeKey, enabled: boolean): void => {
     switch (key) {
       case 'mute': muted = enabled; return; // /mute on ⇒ muted (quiet)
-      case 'trust': policyState.trustUntilRevoked = enabled; return;
+      case 'trust':
+        policyState.trustUntilRevoked = enabled;
+        if (!enabled) permissionRouter.clearGrants();
+        return;
       // `/safe off` reverts to whatever the config asked for, not to a
       // hard-coded 'readonly' — that used to silently switch read-only
       // auto-allow ON for a user who had never opted into any auto-approval.
@@ -1335,15 +1423,29 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
           runtimeSet(req.key, req.enabled);
           reply({ kind: 'ack' });
           return;
+        case 'hook.cancel': {
+          const key = resolveKey(req.sessionId, req.cwd, req.wrappedId, req.vendor);
+          cancelTurnAnnouncement(key);
+          permissionRouter.cancel({ key, sessionId: req.sessionId, matchAgent: null });
+          clearLocalPrompt(key, req.sessionId, req.cwd);
+          if (sessions.get(key)) {
+            events.broadcast({ type: 'session-upsert', session: sessions.upsert({ key, cwd: req.cwd, status: 'idle' }) });
+          }
+          reply({ kind: 'ack' });
+          return;
+        }
         case 'hook.permission.request': {
-          const key = resolveKey(req.sessionId, req.cwd, req.wrappedId);
+          const key = resolveKey(req.sessionId, req.cwd, req.wrappedId, req.vendor);
+          ensureVendorLabel(key, req.cwd, req.vendor);
           const r = await permissionRouter.requestPermission({
-            key, cwd: req.cwd, toolName: req.toolName, input: req.input,
+            key, cwd: req.cwd, toolName: req.toolName, input: req.input, vendor: req.vendor,
             permissionMode: req.permissionMode,
             timeoutSec: clampPermissionTimeout(req.timeoutSec),
             ...(req.sessionId ? { sessionId: req.sessionId } : {}),
             ...(req.agentId ? { agentId: req.agentId } : {}),
             ...(req.headless ? { headless: true } : {}),
+            ...(req.graceSec !== undefined ? { graceSec: req.graceSec } : {}),
+            ...(req.syncOnly ? { syncOnly: true } : {}),
             ...(ctx.onDisconnect ? { onAbandoned: ctx.onDisconnect } : {}),
           });
           // 'gone' = the shim already died — the socket is gone, there is
@@ -1355,6 +1457,7 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
           // pass-through {} — CC then owns the prompt, which is the point.
           reply({
             kind: 'hook.permission.result',
+            ...(r.explicitlyApproved ? { explicitlyApproved: true } : {}),
             decision: r.decision === 'local' || r.decision === 'handback' ? 'defer' : r.decision,
             ...(r.message ? { message: r.message } : {}),
             ...(r.updatedInput !== undefined ? { updatedInput: r.updatedInput } : {}),
@@ -1362,11 +1465,15 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
           return;
         }
         case 'hook.permission.answer':
+          if (typeof req.approved !== 'boolean') {
+            reply({ kind: 'error', message: 'hook.permission.answer requires a boolean approved value' });
+            return;
+          }
           permissionRouter.answer(req.requestId, req.approved, req.message);
           reply({ kind: 'ack' });
           return;
         case 'hook.continue.request': {
-          const key = resolveKey(req.sessionId, req.cwd, req.wrappedId);
+          const key = resolveKey(req.sessionId, req.cwd, req.wrappedId, req.vendor);
           // Stop = the MAIN session's turn ended; its own still-pending approval
           // card is stale. Scope to matchAgent:null — a backgrounded sub-agent
           // outlives the parent turn and its tool call is still genuinely
@@ -1379,6 +1486,7 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
           // Without this the first notification for that session goes out with
           // no label at all, which is the one thing it cannot afford to omit.
           // Same guard, same reason, as the hook.notify handler's.
+          ensureVendorLabel(key, req.cwd, req.vendor);
           if (!sessions.get(key)) sessions.upsert({ key, cwd: req.cwd });
           // A turn that dies fires StopFailure and no Stop, so arriving here at
           // all is proof the session is working again: whatever was killing its
@@ -1393,9 +1501,28 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
            *  Never waits for the continue broker: that await runs for the whole
            *  window (30 min by default), and a notification delayed by it would
            *  arrive after the thing it announces is over. */
+          const last = typeof req.lastMessage === 'string' ? req.lastMessage : undefined;
           const notifyTurn = (): void => {
-            deliver({ key, label: sessionLabel(key), kind: 'idle', detail: req.lastMessage ?? '' });
+            deliver({ key, label: sessionLabel(key), kind: 'idle', detail: last ?? '' });
           };
+          if (req.fireAndForget) {
+            // 同步 Stop hook(Codex / Antigravity):先立即返回释放 hook 进程,
+            // 再在 daemon 后台异步走 grace 静默门控与飞书纯完成通知。
+            reply({ kind: 'hook.continue.result', reply: null });
+            void (async () => {
+              if (!(await gracePassed(key))) return;
+              notifyTurn();
+              events.broadcast({ type: 'session-upsert', session: sessions.upsert({ key, cwd: req.cwd, status: 'idle', ...(last ? { lastMessage: last } : {}) }) });
+              if (muted || sessions.get(key)?.muted) return;
+              const raw = last ?? (typeof req.context === 'string' && req.context !== TURN_FINISHED_SENTINEL ? req.context : '');
+              const title = req.turnEnded ? 'Turn ended' : 'Turn finished';
+              const body = buildNotifyOnlyCardBody(raw, req.turnEnded);
+              for (const t of configuredChats()) {
+                sendNotice(t, { title, body, cwd: key });
+              }
+            })().catch(() => logJson('notify.undelivered', { key, reason: 'render-failed' }));
+            return;
+          }
           if (shouldFastNullContinue(configuredChats().length, events.size())) {
             // Nobody can ANSWER (no IM chat, no dashboard client) — don't make
             // the Stop hook sit its full window for nothing. The desktop is not
@@ -1413,7 +1540,6 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
           // 一轮(UserPromptSubmit),就取消,不发续跑卡(消除刷屏);静默才推卡。
           // (async Stop hook 让 turn 立即结束,本 grace 不占用你的终端。)
           if (!(await gracePassed(key))) {
-            events.broadcast({ type: 'session-upsert', session: sessions.upsert({ key, cwd: req.cwd, status: 'active' }) });
             reply({ kind: 'hook.continue.result', reply: null });
             return;
           }
@@ -1429,17 +1555,8 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
           return;
         }
         case 'hook.notify': {
-          const key = resolveKey(req.sessionId, req.cwd, req.wrappedId);
-          // A notify can be the FIRST thing the daemon ever hears about this
-          // session (e.g. right after a daemon restart, for a session that was
-          // already running) — register it before anything below renders a
-          // `sessionTag(key)` label, or the very first line ever sent for this
-          // session goes out with no label at all (the one thing that line
-          // cannot answer on its own). The guard is an optimization, not a
-          // safety belt: only a genuine miss gets this bare upsert, but an
-          // existing entry would survive one anyway — `muted` is not an
-          // UpsertPatch field at all, and continueId/pending/status fall back
-          // to the previous value when the patch omits them.
+          const key = resolveKey(req.sessionId, req.cwd, req.wrappedId, req.vendor);
+          ensureVendorLabel(key, req.cwd, req.vendor);
           if (!sessions.get(key)) sessions.upsert({ key, cwd: req.cwd });
           const s = sessions.get(key);
           if (req.localWaiting) {
@@ -1632,8 +1749,9 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
           return;
         }
         case 'hook.event': {
-          const key = resolveKey(req.event.sessionId, req.event.cwd, req.wrappedId);
+          const key = resolveKey(req.event.sessionId, req.event.cwd, req.wrappedId, req.vendor);
           const ev = req.event;
+          if (ev.event !== 'session-end') ensureVendorLabel(key, ev.cwd, req.vendor);
           // Local terminal answered a permission dialog → release the parallel
           // remote card (CC dual-channel: PostToolUse = approved locally,
           // PermissionDenied = denied locally, a new prompt = dialog long gone).
@@ -1647,7 +1765,7 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
           // key+tool from cancelling each other's cards.
           if (ev.event === 'activity') {
             // 精确关联:回答者身份(agent_id 缺失 = 主会话)必须与 pending 一致
-            permissionRouter.cancel({ key, toolName: ev.toolName, sessionId: ev.sessionId, matchAgent: ev.agentId ?? null });
+            permissionRouter.cancel({ key, toolName: ev.toolName, sessionId: ev.sessionId, matchAgent: ev.agentId ?? null, skipSync: true });
             // This sub-agent's tool ran ⇒ its dialog was answered at the keyboard.
             // agentId is required, not optional: parallel sub-agents share key +
             // toolName, so matching without it would retire a sibling's notice.
@@ -1677,7 +1795,9 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
             // removed by applyMonitorEvent below anyway).
             retireGoneSession(key, ev.cwd, ev.sessionId);
           }
-          events.broadcast(applyMonitorEvent(sessions, ev, key, req.agentPid));
+          if (!(ev.event === 'activity' && sessions.get(key)?.pending?.syncOnly)) {
+            events.broadcast(applyMonitorEvent(sessions, ev, key, req.agentPid));
+          }
           reply({ kind: 'ack' });
           return;
         }
@@ -1688,7 +1808,10 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
         }
         case 'session.unregister': {
           const removed = sessions.unregister(req.id);
-          if (removed) events.broadcast({ type: 'session-remove', id: removed.id });
+          if (removed) {
+            retireGoneSession(removed.id, removed.cwd, undefined, true);
+            events.broadcast({ type: 'session-remove', id: removed.id });
+          }
           reply({ kind: 'ack' });
           return;
         }
@@ -1723,7 +1846,6 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
     setMode: (m) => { writeMode(opts.home, m); logJson('mode.set', { mode: m }); },
     heldSubagentCount: () => permissionRouter.heldSubagentCount(),
     setAutoApprove: (safe: boolean) => runtimeSet('safe', safe),
-    addAllowTool: (tool: string) => { policyState.allowTools?.add(tool); },
     askFlow,
     repaintAsk,
     resolveReply: (channel, messageId) => msgToKey.get(`${channel}:${messageId}`),
@@ -1748,6 +1870,8 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
     clearInterval(sweeper);
     clearInterval(inboxSweeper);
     clearInterval(logRotator);
+    for (const key of continueGrace.keys()) cancelContinueCard(key);
+    for (const key of pendingDeath.keys()) cancelDeathReport(key);
     const forceExit = setTimeout(() => {
       // eslint-disable-next-line no-console
       console.error('tlive daemon: forced exit (event loop did not drain in 2s)');

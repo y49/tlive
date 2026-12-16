@@ -47,7 +47,7 @@ tlive run claude   # (可选)包装会话 → 实时 web 终端 + 预览卡
 
 扫一次码,dashboard 列出所有会话并实时串流每个 run。开启远程审批
 (`tlive mode full`)后,工具调用需要审批时,IM 收到带 **允许 / 拒绝 /
-总是允许** 按钮的卡片,web 卡片同步亮红。
+本会话允许此工具** 按钮的卡片，web 卡片同步亮红。
 
 ## 两档集成
 
@@ -70,8 +70,8 @@ IM 消息带 `label · ` 前缀(会话目录名),但不再用图标区分包装/
 ## 功能一览
 
 - **姿态 —— `off` / `notify`(默认)/ `full` / `all`。** 一个坐在所有细旋钮
-  之上的粗开关,按"tlive 拦多少"升序排列。**`off`** 让每个 hook 都成
-  no-op(kill switch——不 gating、不通知、不监看、不懒启动 daemon)。
+  之上的粗开关。**`off`** 关闭远程审批、通知和监看。Antigravity 的
+  PreToolUse 仍返回 `ask`，交给宿主处理。
   **`notify`**(默认)只监看 + 通知,但 shim 物理上无法 hold 或阻塞任何
   审批——每个提示都保持 100% 原生(你本地终端的对话框,或无头时 CC 自己的
   auto-deny);提示在终端等你时,通知只送到**这台机器**——桌面通知 + dashboard
@@ -102,8 +102,8 @@ IM 消息带 `label · ` 前缀(会话目录名),但不再用图标区分包装/
   - **渲染** —— diff/命令、高危模式标记、secret 打码。Telegram 卡片克制
     (标题粗体、按钮纯文字;唯一 emoji 是高危/错误上的 `⚠️`),长 diff 走
     expandable 折叠——用较新 Telegram 客户端渲染最佳。
-  - **高危开关** —— **"总是允许 \<工具\>"** 按工具放行(内存态、重启清零;
-    Claude Code 上远程替你点掉原生对话);`/trust on|off` 整体暂停审批。
+  - **授权范围** -- 单工具授权仅限当前 Agent 会话。`/trust on` 全局放行，
+    `/trust off` 或重启守护进程会清除两种授权。
   - **子代理默认透传** —— 在 `full` 下,tlive 返回 `{}` 交给 CC 原生处理,
     所以它的终端框和没装 tlive 时完全一样地弹出。**`tlive mode all`** 连
     子代理审批也一并 hold 住,但代价是真实的:对异步 agent,CC 会在决定
@@ -161,8 +161,7 @@ IM 消息带 `label · ` 前缀(会话目录名),但不再用图标区分包装/
 
 Claude Code 插件里打包了 9 个 hook 事件、一个 `tlive` skill(用法/诊断/
 安全模型,挂在 `/tlive:*` 命名空间下)、以及 `/tlive:url`、`/tlive:status`
-两个 slash 命令。Codex 插件只带 skill——Codex 没有 hook 也不需要,它的集成
-方式是 app-server companion(见下文)。厂商会把插件
+两个 slash 命令。Codex 插件只带 skill，默认通过 app-server companion 接入。厂商会把插件
 **复制**进自己的 cache(Claude Code 是 `~/.claude/plugins/cache`,Codex 是
 `$CODEX_HOME/plugins/cache/tlive/tlive/local/`)——升级 `tlive` 本体之后,
 重跑一次 `tlive setup --hooks-only` 刷新这份拷贝。
@@ -193,8 +192,11 @@ add y49/tlive` 再 `claude plugin install tlive@tlive`,直接从仓库根的
 
 ## Codex:app-server companion
 
-Codex 没有 hook、也没有信任这一步——上面 Claude 那套 hooks/trust 流程完全
-不适用。tlive 改为连上一个 `codex app-server --listen unix://…` 进程:
+**Orca 和 Antigravity** 请按[手动接入指南](docs/manual-hooks.md#codex-and-antigravity)配置。
+setup 不会注册这两套 hook。使用 Codex hook 时，将 `codex.companion` 设为 `false`，
+重启 tlive，再用 `/hooks` 审核并信任每条命令。两套 hook 的完成卡仅作通知，不支持回复续跑。
+
+默认情况下，tlive 连接一个 `codex app-server --listen unix://…` 进程。
 如果 tlive 的 socket 路径上已经有一个在监听就直接 adopt,没有就起一个
 (脱离进程组,带 respawn/backoff)。你跑的任何 `codex` TUI 都会**自动连上**那个
 socket——这是 Codex 自身的特性,不是 tlive 每次会话去配置的。
@@ -241,16 +243,14 @@ tlive 刻意**不做**"手机从零 vibe coding"——官方远程做得更好�
   tailscale/HTTPS 反代);IM 是推送,web 需要你自己去拉。
 - **IM 入站**:fail-closed。非配置 chat 的消息/按钮一律丢弃;群聊场景可加
   `allowedSenders` 按用户加固。
-- **`/trust on` 与"总是允许"是高危开关**:会自动放行。两者皆内存态、daemon
-  重启即清。优先用按工具放行而非 `/trust`。你自己 Claude 设置里的
+- **`/trust on` 和会话内单工具授权** 均可自动放行。用 `/trust off` 或重启守护进程撤销。Claude 设置里的
   `permissions.deny` 永远赢——hook 无法越过它。
 - **兜底是静默**:没配 chat、超时、daemon 没起 → hook 输出 `{}`,Claude 在
   本地终端照常提示,就像 tlive 不存在。
-- **Codex 审批天然 fail-safe**——原生提示永远不会被 tlive 卡住(没有窗口,
-  也就没有超时);companion 连不上时 Codex 就走自己的本地审批流,`tlive
-  status` 会报告 `codex: app-server companion unreachable — approvals
-  local-only`。companion 在线时,远程卡和原生提示同场竞速——先答先得,和
-  Claude Code 的并行通道语义一致。
+- **Codex companion** 的远程卡和原生提示可同时作答。Codex 和 Antigravity 的
+  hook 会同步等待远程审批。选择卡片上的「Answer at the terminal instead」可交还本地。
+  切换模式只影响新请求，已有卡片需单独处理。
+  Antigravity 的审批信息不完整时，标有「Review locally」的卡片仅支持拒绝或交还本地。
 
 ## CLI
 
@@ -262,8 +262,7 @@ tlive logs [-f]        看 daemon 日志
 tlive run <cmd> …      包装进程:本地终端 + web 终端
 tlive url              打印 dashboard 地址 + 二维码(全屏应用盖住 run banner 时用)
 tlive mode off|notify|full|all   设置姿态(见"功能一览");下一个 hook 即生效
-tlive hook <event>     hook shim(Claude Code 调用,不是给你用的;
-                        Codex 没有 hook——见 app-server companion)
+tlive hook [--codex|--antigravity] <event>     宿主调用的 hook 入口
 ```
 
 `setup`、`start`、`stop`、`status`、`logs`、`run`、`url`、`hook` 是冻结面

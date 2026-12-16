@@ -37,8 +37,6 @@ export interface InboundHandlerDeps {
    *  consequence that is not actually true, so the notice only shows when
    *  this is > 0. */
   heldSubagentCount: () => number;
-  /** Grant "always allow <tool>" (in-memory). */
-  addAllowTool: (tool: string) => void;
   /** AskUserQuestion progress for every pending request: the parsed batch, the
    *  cursor, the answers collected so far and the current question's checkbox
    *  picks. Started by the permission router's onPending, consumed the moment
@@ -100,13 +98,19 @@ export class InboundHandler {
     if (!this.deps.senderGuard.allows(env.channel, env.userId)) return;
     if (!env.text && !env.attachments?.length) return;
 
+    // 旧卡或手写指令也不能把交还本地变成持久授权或打开全局信任。
+    const grantAction = /^(?:pause|allowtool):(.+)$/.exec(env.text);
+    if (grantAction && this.deps.permissionRouter.requiresLocalReview(grantAction[1])) {
+      this.deps.permissionRouter.handBack(grantAction[1]);
+      await this.reply(env, { kind: 'text', text: 'Review locally. No tlive grant or trust setting was changed.' });
+      return;
+    }
+
     if (env.text.startsWith('pause:')) {
       const requestId = env.text.slice('pause:'.length);
-      // setTrust 是全局开关,不管这条 in-hand 请求是否还活着都要生效——只有
-      // "批了这一条"这半句可能是假的,分开告知。
-      this.deps.setTrust(true);
       if (this.deps.permissionRouter.answer(requestId, true)) {
-        await this.reply(env, { kind: 'text', text: 'Approvals paused — this one is allowed, and everything after it is auto-allowed. Send /trust off to resume.' });
+        this.deps.setTrust(true);
+        await this.reply(env, { kind: 'text', text: 'tlive approvals paused. Native permission checks still apply. Send /trust off to resume.' });
       } else {
         await this.reply(env, { kind: 'text', text: STALE_CARD_NOTICE });
       }
@@ -114,24 +118,9 @@ export class InboundHandler {
     }
 
     if (env.text.startsWith('allowtool:')) {
-      // allowtool:<requestId> — grant "always allow <tool>" AND approve the
-      // request in hand. The tool name is NOT in the payload: Telegram caps
-      // callback_data at 64 bytes and rejects the whole card when a button is
-      // over, which the old `:<toolName>` suffix was for every name longer than
-      // 17 characters (every mcp__server__tool). Resolve it from the pending
-      // request instead — read BEFORE answer(), which drops the entry.
       const requestId = env.text.slice('allowtool:'.length);
-      const tool = requestId ? this.deps.permissionRouter.toolNameFor(requestId) : undefined;
-      // No pending request ⇒ no way to know which tool was meant, so unlike the
-      // old payload-carried name there is nothing to grant globally here. A card
-      // this stale can no longer approve anything either, so say so and stop.
-      if (!tool) {
-        await this.reply(env, { kind: 'text', text: STALE_CARD_NOTICE });
-        return;
-      }
-      this.deps.addAllowTool(tool);
-      if (this.deps.permissionRouter.answer(requestId, true)) {
-        await this.reply(env, { kind: 'text', text: `Approved. ${tool} will be auto-allowed from now on (until daemon restart; unaffected by /trust off).` });
+      if (this.deps.permissionRouter.answerAlways(requestId)) {
+        await this.reply(env, { kind: 'text', text: 'Approved in tlive for this agent in this session until /trust off or restart. Native checks still apply. Without a reliable session or tool ID, approval applies once.' });
       } else {
         await this.reply(env, { kind: 'text', text: STALE_CARD_NOTICE });
       }
@@ -375,7 +364,7 @@ export class InboundHandler {
         return;
       case 'trust':
         this.deps.setTrust(cmd.enabled);
-        await this.reply(env, { kind: 'text', text: `Approvals ${cmd.enabled ? 'paused (everything auto-allowed)' : 'resumed'}` });
+        await this.reply(env, { kind: 'text', text: `Approvals ${cmd.enabled ? 'paused in tlive (native checks still apply)' : 'resumed'}` });
         return;
       case 'safe':
         this.deps.setAutoApprove(cmd.enabled);
@@ -399,7 +388,11 @@ export class InboundHandler {
         const staleHoldNotice = heldCount > 0
           ? ` ${heldCount} already-held sub-agent request${heldCount === 1 ? '' : 's'} stay${heldCount === 1 ? 's' : ''} held — use "Answer at the terminal instead" on ${heldCount === 1 ? 'its' : 'each'} card to release ${heldCount === 1 ? 'it' : 'one'}.`
           : '';
-        await this.reply(env, { kind: 'text', text: text + staleHoldNotice });
+        const sync = MODES.indexOf(cmd.mode) < MODES.indexOf(prev) ? this.deps.permissionRouter.heldSyncCount() : 0;
+        const syncNotice = sync > 0
+          ? ` ${sync} synchronous approval${sync === 1 ? ' is' : 's are'} still pending. Use "Answer at the terminal instead" on each card to hand it back.`
+          : '';
+        await this.reply(env, { kind: 'text', text: text + staleHoldNotice + syncNotice });
         return;
       }
       case 'mode-prompt': {
@@ -419,7 +412,7 @@ export class InboundHandler {
         // never one-shot enable a dangerous state like /trust.
         const P = {
           mute: { title: 'tlive · /mute', body: 'Mute IM notifications? (on = quiet; desktop toasts are separate)', on: 'Mute (quiet)', off: 'Notifications on' },
-          trust: { title: 'tlive · /trust', body: 'Pause approvals? “On” auto-allows **everything** until you resume.', on: 'Pause (auto-allow all)', off: 'Resume' },
+          trust: { title: 'tlive · /trust', body: 'Pause tlive approvals? Native checks still apply.', on: 'Pause (auto-allow all)', off: 'Resume' },
           safe: { title: 'tlive · /safe', body: 'Safe auto-approve? Routine ops run without a card; dangerous / MCP / unknown tools still ask.', on: 'Safe on', off: 'Safe off' },
         }[cmd.which];
         await this.reply(env, {

@@ -6,6 +6,7 @@
 // Security default: if daemon is unreachable or no binding exists (defer),
 // output {} and exit 0 → Claude falls back to local TUI permission prompt.
 
+import { openSync, readSync, fstatSync, closeSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { request } from '../../kernel/ipc/client.js';
@@ -13,6 +14,7 @@ import {
   HOOK_EVENT_NAMES,
   parseHookInput,
   permissionRequestDecisionOut,
+  antigravityPreToolUseDecisionOut,
   sessionStartOut,
   effectiveMode,
   type HookEventName,
@@ -73,7 +75,46 @@ async function readStdin(): Promise<unknown> {
 
 // Generated from the canonical event list so it can never drift again
 // (the old hand-written line had already lost subagent-start/subagent-stop).
-const USAGE = `Usage: tlive hook [--codex] <${HOOK_EVENT_NAMES.join('|')}>\n`;
+const USAGE = `Usage: tlive hook [--codex|--antigravity] <${HOOK_EVENT_NAMES.join('|')}>\n       tlive hook --codex interrupt\n`;
+
+/** 从 Antigravity transcript.jsonl 尾部提取本轮最后一条模型回复正文。
+ *  只读末尾 256 KB,遇到本轮的 USER_INPUT 即停止,永不抛错影响 hook 退出。 */
+export function readAntigravityLastMessage(transcriptPath?: string): string | undefined {
+  if (!transcriptPath) return undefined;
+  let fd: number | undefined;
+  try {
+    fd = openSync(transcriptPath, 'r');
+    const size = fstatSync(fd).size;
+    if (size <= 0) return undefined;
+    const maxBytes = 256 * 1024;
+    const start = Math.max(0, size - maxBytes);
+    const len = size - start;
+    const buf = Buffer.allocUnsafe(len);
+    const bytesRead = readSync(fd, buf, 0, len, start);
+    const text = buf.subarray(0, bytesRead).toString('utf-8');
+    const lines = text.split('\n');
+    // 从文件中间截断时,首行可能不完整,直接跳过
+    const firstIdx = start > 0 ? 1 : 0;
+    for (let i = lines.length - 1; i >= firstIdx; i--) {
+      const line = lines[i]?.trim();
+      if (!line) continue;
+      let entry: { source?: unknown; type?: unknown; content?: unknown };
+      try { entry = JSON.parse(line); } catch { continue; }
+      if (entry.type === 'USER_INPUT') break;
+      if (entry.source === 'MODEL' && entry.type === 'PLANNER_RESPONSE' && typeof entry.content === 'string') {
+        const trimmed = entry.content.trim();
+        if (trimmed) return trimmed;
+      }
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
 
 // 窗口计算已下沉到 config 层(三方共用,见 kernel/config/window.ts);
 // 保留 re-export 以免动既有调用点。
@@ -107,7 +148,7 @@ export function continueWindow(approvals?: { continueWindowSec?: number }): numb
  *             tlive can never hold/block an approval (it falls through to CC-native);
  *             every monitoring/notification hook still runs.
  *  - full   → null everywhere: current behaviour (remote approval + monitoring). */
-export function modeShortCircuit(mode: ShimMode, event: HookEventName): string | null {
+export function modeShortCircuit(mode: ShimMode, event: HookEventName | 'interrupt'): string | null {
   if (mode === 'off') return '{}';
   if (mode === 'notify' && event === 'permission-request') return '{}';
   return null;
@@ -125,9 +166,13 @@ function readMode(home: string): ShimMode {
   }
 }
 
-export function parseHookArgs(argv: string[]): { event?: HookEventName; vendor: HookVendor } {
-  const vendor: HookVendor = argv.includes('--codex') ? 'codex' : 'claude';
-  const event = argv.find((a) => !a.startsWith('--')) as HookEventName | undefined;
+export function parseHookArgs(argv: string[]): { event?: HookEventName | 'interrupt'; vendor: HookVendor } {
+  const vendor: HookVendor = argv.includes('--antigravity')
+    ? 'antigravity'
+    : argv.includes('--codex')
+    ? 'codex'
+    : 'claude';
+  const event = argv.find((a) => !a.startsWith('--')) as HookEventName | 'interrupt' | undefined;
   return { event, vendor };
 }
 
@@ -155,19 +200,20 @@ export function localWaitingFields(w?: 'approval' | 'relayed-approval' | 'questi
 
 export async function runHook(argv: string[]): Promise<void> {
   const { event, vendor } = parseHookArgs(argv);
-  if (!event) {
+  if (!event || (event === 'interrupt' && vendor !== 'codex')) {
     process.stderr.write(USAGE);
     process.exit(1);
   }
 
-  if (vendor === 'codex') {
-    // Codex hooks are retired — the app-server companion is the sole
-    // integration now. Stray old dev-build hooks.json entries land here;
-    // answer gracefully instead of erroring so they don't break anything.
-    process.stderr.write('codex hooks are retired; tlive integrates via app-server\n');
-    process.stdout.write('{}');
-    return;
-  }
+  const agy = vendor === 'antigravity';
+  const vendorField = vendor !== 'claude' ? { vendor } : {};
+  // Antigravity 同步 hook 兜底输出:Stop 必须为 {"decision":""},PreToolUse 必须为 {"decision":"ask"} 防止误放行
+  const fallbackOut = (): string => {
+    if (!agy) return '{}';
+    if (event === 'stop') return '{"decision":""}';
+    if (event === 'permission-request') return '{"decision":"ask"}';
+    return '{}';
+  };
 
   // Posture gate FIRST — before reading stdin / any IPC / daemon autostart. In
   // 'notify' (default) a permission-request never reaches the hold logic below;
@@ -176,11 +222,23 @@ export async function runHook(argv: string[]): Promise<void> {
   const home = process.env.TLIVE_HOME ?? join(homedir(), '.tlive');
   const mode = readMode(home);
   const short = modeShortCircuit(mode, event);
-  if (short !== null) { process.stdout.write(short); return; }
+  if (short !== null) {
+    process.stdout.write(fallbackOut());
+    return;
+  }
 
   try {
     const raw = await readStdin();
-    const n = parseHookInput(event, raw);
+    const rawObj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+
+    // Antigravity PreInvocation 在单轮多次工具调用前都会触发;仅 invocationNum === 0 视为新一轮用户输入
+    if (agy && event === 'user-prompt-submit' && typeof rawObj.invocationNum === 'number' && rawObj.invocationNum > 0) {
+      process.stdout.write('{}');
+      return;
+    }
+
+    // Codex Interrupt 只复用 Stop 的会话字段，不加入 Claude 插件事件表。
+    const n = parseHookInput(event === 'interrupt' ? 'stop' : event, raw, vendor);
     // Inherited from a `tlive run` pty (like $TMUX): routes this hook's traffic
     // to that exact session card, so several wrapped sessions can share one cwd.
     const wrappedId = process.env.TLIVE_SESSION;
@@ -188,13 +246,23 @@ export async function runHook(argv: string[]): Promise<void> {
     // retirement path a hook session has that doesn't depend on a hook firing.
     const agentPid = agentPidFromEnv(process.env);
 
+    if (event === 'interrupt' || (agy && event === 'stop' && rawObj.terminationReason === 'USER_CANCELED')) {
+      await request(
+        { kind: 'hook.cancel', cwd: n.cwd, sessionId: n.sessionId, vendor, ...(wrappedId ? { wrappedId } : {}) },
+        { timeoutMs: OBSERVE_IPC_TIMEOUT_MS },
+      ).catch(() => undefined);
+      process.stdout.write(fallbackOut());
+      return;
+    }
+
     if (event === 'permission-request') {
-      // CC hook 与本地对话并行(先答先得),窗口拉满 24h,本地答掉由 daemon 的
-      // cancel 触发器(PostToolUse/UserPromptSubmit/Stop)释放本进程。
+      // Codex 和 Antigravity 均在本地审批前同步等待，需立即发卡并支持交还本地。
       const approvals = (() => {
         try { return loadConfig(process.env.TLIVE_HOME ?? join(homedir(), '.tlive')).approvals; } catch { return undefined; }
       })();
       const win = approvalWindow(approvals);
+      const timeoutSec = agy ? Math.min(win.timeoutSec, 3540) : win.timeoutSec;
+      const ipcMs = agy ? (timeoutSec + 30) * 1000 : win.ipcMs;
       const a = n as Extract<typeof n, { event: 'approval-request' }>;
       const r = await request(
         {
@@ -204,34 +272,30 @@ export async function runHook(argv: string[]): Promise<void> {
           toolName: a.toolName,
           input: a.input,
           permissionMode: a.permissionMode,
-          timeoutSec: win.timeoutSec,
+          timeoutSec,
           ...(a.agentId ? { agentId: a.agentId } : {}),
           ...(headlessFromEnv(process.env) ? { headless: true } : {}),
           ...(wrappedId ? { wrappedId } : {}),
+          ...(vendor !== 'claude' ? { graceSec: 0, syncOnly: true } : {}),
+          ...vendorField,
         },
-        { timeoutMs: win.ipcMs },
+        { timeoutMs: ipcMs },
       );
       const decision = r.kind === 'hook.permission.result' ? r.decision : 'defer';
       const message = r.kind === 'hook.permission.result' ? r.message : undefined;
       const updatedInput = r.kind === 'hook.permission.result' ? r.updatedInput : undefined;
-      process.stdout.write(JSON.stringify(permissionRequestDecisionOut(decision, message, updatedInput)));
+      const explicitlyApproved = r.kind === 'hook.permission.result' && r.explicitlyApproved === true;
+      process.stdout.write(JSON.stringify(
+        agy ? antigravityPreToolUseDecisionOut(decision, message, explicitlyApproved) : permissionRequestDecisionOut(decision, message, updatedInput),
+      ));
       return;
     }
 
     if (event === 'notification' || event === 'post-tool-use-failure' || event === 'stop-failure') {
       const att = n as { cwd: string; sessionId: string; message: string; droppable?: boolean; localWaiting?: 'approval' | 'relayed-approval' | 'question' | 'elsewhere'; sessionError?: { text: string; transient: boolean } };
       const level = event === 'notification' ? 'info' : 'error';
-      // droppable 照常发 hook.notify IPC——只透传标记,让 daemon 决定怎么处理。
-      // Fix 3b:曾经在这里提前 return 跳过整条 IPC,连 dashboard 的
-      // events.broadcast 一起吞了(PostToolUse/PostToolUseFailure 互斥,dashboard
-      // 没有别的途径看到这次工具活动)——落点错了,判断归 daemon。
-      // ⚠️ 当前 daemon 已经不据它做任何事(见 normalizer 里那段);它现在的唯一
-      // 作用是让**尚未重启的旧 daemon**继续把工具失败挡在 IM 之外。
-      // localWaiting(issue #49)同一课的同一答案:shim 只透传,daemon 拿
-      // pending 判重 —— full 模式已有卡就丢,没卡(notify 模式 / 立即 defer)
-      // 就走本地等待通知链。曾经在这里无条件吞掉,notify 模式下权限框零通知。
       await request(
-        { kind: 'hook.notify', cwd: att.cwd, sessionId: att.sessionId, level, message: att.message, ...(wrappedId ? { wrappedId } : {}), ...(agentPid ? { agentPid } : {}), ...(att.droppable ? { droppable: true } : {}), ...localWaitingFields(att.localWaiting), ...(att.sessionError ? { sessionError: att.sessionError } : {}) },
+        { kind: 'hook.notify', cwd: att.cwd, sessionId: att.sessionId, level, message: att.message, ...(wrappedId ? { wrappedId } : {}), ...(agentPid ? { agentPid } : {}), ...(att.droppable ? { droppable: true } : {}), ...localWaitingFields(att.localWaiting), ...(att.sessionError ? { sessionError: att.sessionError } : {}), ...vendorField },
         { timeoutMs: OBSERVE_IPC_TIMEOUT_MS },
       ).catch(() => undefined);
       process.stdout.write('{}');
@@ -239,9 +303,68 @@ export async function runHook(argv: string[]): Promise<void> {
     }
 
     if (event === 'stop') {
+      const att = n as { cwd: string; sessionId: string; message: string; lastMessage?: string };
+      // Antigravity 同步 Stop 处理:区分用户主动取消 / 报错终止 / 正常完成
+      if (agy) {
+        const termReason = typeof rawObj.terminationReason === 'string' ? rawObj.terminationReason : '';
+        if (['ERROR', 'MAX_INVOCATIONS', 'MAX_FORCED_INVOCATIONS', 'MAX_TOKEN_BUDGET_EXCEEDED'].includes(termReason)) {
+          await request(
+            {
+              kind: 'hook.notify',
+              cwd: att.cwd,
+              sessionId: att.sessionId,
+              level: 'error',
+              message: `session error: ${termReason}`,
+              sessionError: { text: termReason, transient: false },
+              ...(wrappedId ? { wrappedId } : {}),
+              ...vendorField,
+            },
+            { timeoutMs: OBSERVE_IPC_TIMEOUT_MS },
+          ).catch(() => undefined);
+          process.stdout.write('{"decision":""}');
+          return;
+        }
+        const transcriptPath = typeof rawObj.transcriptPath === 'string' ? rawObj.transcriptPath : undefined;
+        const lastMessage = att.lastMessage ?? readAntigravityLastMessage(transcriptPath);
+        await request(
+          {
+            kind: 'hook.continue.request',
+            cwd: att.cwd,
+            sessionId: att.sessionId,
+            context: att.message,
+            ...(lastMessage ? { lastMessage } : {}),
+            ...(wrappedId ? { wrappedId } : {}),
+            fireAndForget: true,
+            ...(termReason !== 'NO_TOOL_CALL' || rawObj.fullyIdle === false ? { turnEnded: true } : {}),
+            ...vendorField,
+          },
+          { timeoutMs: OBSERVE_IPC_TIMEOUT_MS },
+        ).catch(() => undefined);
+        process.stdout.write('{"decision":""}');
+        return;
+      }
+
+      // Codex hooks Stop 走非阻塞完成通知(毫秒级退出,不阻塞 Orca / 终端)
+      if (vendor === 'codex') {
+        await request(
+          {
+            kind: 'hook.continue.request',
+            cwd: att.cwd,
+            sessionId: att.sessionId,
+            context: att.message,
+            ...(att.lastMessage ? { lastMessage: att.lastMessage } : {}),
+            ...(wrappedId ? { wrappedId } : {}),
+            fireAndForget: true,
+            ...vendorField,
+          },
+          { timeoutMs: OBSERVE_IPC_TIMEOUT_MS },
+        ).catch(() => undefined);
+        process.stdout.write('{}');
+        return;
+      }
+
       // async Stop hook(插件配 async:true+asyncRewake:true):CC 不等本进程,turn
       // 立即结束(键盘前零卡);本进程在后台等 daemon 的续跑回复。
-      const att = n as { cwd: string; sessionId: string; message: string; lastMessage?: string };
       // Hook-resumed turns must report completion and accept another remote reply.
       // Waiting does not create a loop: only an explicit reply below exits 2;
       // timeout or unavailable daemon exits 0 without waking the session.
@@ -272,7 +395,7 @@ export async function runHook(argv: string[]): Promise<void> {
 
     // post-tool-use / user-prompt-submit / session-start / session-end → monitoring
     await request(
-      { kind: 'hook.event', event: n as MonitorEvent, ...(wrappedId ? { wrappedId } : {}), ...(agentPid ? { agentPid } : {}) },
+      { kind: 'hook.event', event: n as MonitorEvent, ...(wrappedId ? { wrappedId } : {}), ...(agentPid ? { agentPid } : {}), ...vendorField },
       { timeoutMs: OBSERVE_IPC_TIMEOUT_MS },
     ).catch(() => {
       if (event === 'session-start') {
@@ -291,8 +414,7 @@ export async function runHook(argv: string[]): Promise<void> {
       process.stdout.write('{}');
     }
   } catch {
-    // daemon 不可达/出错 → 安全默认 {}:CC pass-through(本地对话在),
-    // Codex 无决策 → 原生审批流。绝不 auto-allow。
-    process.stdout.write('{}');
+    // daemon 不可达/出错 → 安全默认:CC/Codex 返回 {},Antigravity PreToolUse 返回 {"decision":"ask"} 绝不误放行。
+    process.stdout.write(fallbackOut());
   }
 }

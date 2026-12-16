@@ -15,17 +15,18 @@ import { riskHits } from './risk.js';
 export interface RenderRequest {
   toolName: string;
   input: unknown;
+  reviewCwd?: string;
 }
 
 /** Mask secret-looking substrings. Best-effort; conservative patterns only. */
 export function maskSecrets(s: string): string {
+  // 先处理完整 JSON 和 Bearer，再处理赋值，避免只遮掉 Authorization=Bearer 的前半段。
+  // 用前瞻检查字段名，避免重复关键字或长连字符让正则反复回溯。
   return s
-    .replace(/([?&][\w-]*(?:token|key|auth|password|secret)[\w-]*=)[^&\s]+/gi, '$1***')
-    // env/CLI assignment, case-insensitive; value stops at whitespace or & so it
-    // neither swallows a following URL param nor re-masks an already-masked value.
-    .replace(/\b([\w-]*(?:token|key|secret|password|passwd|apikey|auth)[\w-]*\s*=\s*)[^\s&]+/gi, '$1***')
-    .replace(/\b(Bearer\s+)\S+/gi, '$1***')
-    .replace(/("(?:\w*(?:token|key|secret|password|auth)\w*)"\s*:\s*")[^"]+/gi, '$1***');
+    .replace(/("(?=[\w-]*(?:token|key|secret|password|passwd|auth))[\w-]+"\s*:\s*")(?:\\.|[^"\\])+/gi, '$1***')
+    .replace(/\b(Bearer\s+)[^\s"']+/gi, '$1***')
+    .replace(/(?<![\w-])((?=[\w-]*(?:token|key|secret|password|passwd|auth))[\w-]+\s*=\s*)(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s&]+)/gi, '$1***')
+    .replace(/\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[\w-]{16,}/g, '***');
 }
 
 /** 命中的高危模式点名(而非笼统"risky"),让审批者一眼看到危险在哪。
@@ -52,24 +53,61 @@ function str(input: unknown, key: string): string | undefined {
   return typeof v === 'string' ? v : undefined;
 }
 
-export function renderApprovalCard(req: RenderRequest): { title: string; body: string } {
+export function renderApprovalCard(req: RenderRequest): { title: string; body: string; incomplete?: boolean } {
   const { toolName, input } = req;
   const title = toolName;
-  switch (toolName) {
-    case 'Edit': {
-      const fp = inlineSafe(str(input, 'file_path') ?? '(unknown)');
-      const oldS = maskSecrets(str(input, 'old_string') ?? '');
-      const newS = maskSecrets(str(input, 'new_string') ?? '');
-      const diff = fenceSafe([
-        ...oldS.split('\n').map((l) => `- ${l}`),
-        ...newS.split('\n').map((l) => `+ ${l}`),
-      ].join('\n')).slice(0, 1500);
-      return { title, body: `\n\`${fp}\`\n\n\`\`\`diff\n${diff}\n\`\`\`` };
+  // 以渲染时实际发生的信息损失为准，不在路由层重复猜测长度和脱敏规则。
+  let incomplete = false;
+  const mask = (value: string) => {
+    const safe = maskSecrets(value);
+    if (safe !== value || /[\0\r\u202a-\u202e\u2066-\u2069]/.test(value)) incomplete = true;
+    return safe;
+  };
+  const secretKey = /token|key|secret|password|passwd|auth/i;
+  // 在 JSON 转义之前按原值脱敏，包含嵌套数组和带空格的引号赋值。
+  const json = (value: unknown) => JSON.stringify(value, (key, v) => {
+    // JSON.stringify 的 replacer 无法改写键名，键本身含凭据时隐藏整个对象。
+    if (secretKey.test(key) || (v && typeof v === 'object' && !Array.isArray(v)
+      && Object.keys(v).some(k => mask(k) !== k))) {
+      incomplete = true;
+      return '***';
     }
+    return typeof v === 'string' ? mask(v) : v;
+  });
+  const clip = (value: string, limit: number) => {
+    if (value.length <= limit) return value;
+    incomplete = true;
+    return value.slice(0, limit) + '… [truncated]';
+  };
+  const inline = (value: string) => {
+    if (/[\n`]/.test(value)) incomplete = true;
+    return inlineSafe(mask(value)).replace(/[\r\n]/g, ' ');
+  };
+  const pathText = (path: string) => {
+    if (req.reviewCwd !== undefined && !/^(?:\/|[A-Za-z]:[\\/])/.test(path)) incomplete = true;
+    return inline(path);
+  };
+  const card = (body: string) => ({ title, body, ...(incomplete ? { incomplete: true } : {}) });
+  switch (toolName) {
+    case 'MultiEdit':
+    case 'Edit':
     case 'Write': {
-      const fp = inlineSafe(str(input, 'file_path') ?? '(unknown)');
-      const content = fenceSafe(maskSecrets(str(input, 'content') ?? '')).slice(0, 800);
-      return { title, body: `\nWrite to \`${fp}\`\n\n\`\`\`\n${content}\n\`\`\`` };
+      const fp = pathText(str(input, 'file_path') ?? '(unknown)');
+      const options = (input as { options?: unknown } | null)?.options;
+      const detail = options ? '\n' + clip(inline(json(options)), 300) : '';
+      const path = (toolName === 'Write' ? 'Write to ' : '') + '`' + fp + '`' + detail;
+      if (toolName === 'Write' || toolName === 'MultiEdit') {
+        const multi = toolName === 'MultiEdit';
+        const value = multi ? json((input as { edits?: unknown } | null)?.edits ?? []) : str(input, 'content') ?? '';
+        const content = clip(fenceSafe(mask(value)), multi ? 1500 : 800);
+        return card(`\n${path}\n\n\`\`\`\n${content}\n\`\`\``);
+      }
+      const before = fenceSafe(mask(str(input, 'old_string') ?? '')).replace(/^/gm, '- ');
+      const after = fenceSafe(mask(str(input, 'new_string') ?? '')).replace(/^/gm, '+ ');
+      // 长旧文不能挤掉全部新文，短的一侧把剩余空间留给另一侧。
+      const left = Math.max(749, 1499 - after.length);
+      const diff = clip(before, left) + '\n' + clip(after, 1499 - Math.min(before.length, left));
+      return card(`\n${path}\n\n\`\`\`diff\n${diff}\n\`\`\``);
     }
     case 'NotebookEdit': {
       const fp = inlineSafe(str(input, 'notebook_path') ?? '(unknown)');
@@ -84,7 +122,9 @@ export function renderApprovalCard(req: RenderRequest): { title: string; body: s
       const desc = str(input, 'description') ?? str(input, 'reason');
       // B 全留白:标题后空行(前导 \n) + 描述后空行 + 风险行空开。
       // 无 desc 时前导 \n\n(否则单 \n 被 fence 前 trim 吃掉,标题后无空行)。
-      return { title, body: `${desc ? `\n*${inlineSafe(desc)}*\n\n` : '\n\n'}\`\`\`bash\n${fenceSafe(maskSecrets(cmd))}\n\`\`\`${riskFlag(cmd)}` };
+      const cwd = req.reviewCwd === undefined ? '' : 'Working directory: `' + pathText(str(input, 'cwd') ?? req.reviewCwd) + '`\n\n';
+      const why = desc ? `\n*${inlineSafe(maskSecrets(desc))}*\n\n` : '\n\n';
+      return card(`${why}${cwd}\`\`\`bash\n${fenceSafe(mask(cmd))}\n\`\`\`${riskFlag(cmd)}`);
     }
     case 'apply_patch': {
       const patch = fenceSafe(maskSecrets(str(input, 'command') ?? '')).slice(0, 1500);
@@ -93,17 +133,23 @@ export function renderApprovalCard(req: RenderRequest): { title: string; body: s
     default: {
       // 未知/MCP 工具:键值摘要比裸 JSON 可读得多;值截断,防长文淹没卡片
       const obj = (input ?? {}) as Record<string, unknown>;
-      const secretKey = /token|key|secret|password|passwd|auth/i;
-      const lines = Object.entries(obj)
+      const entries = Object.entries(obj);
+      const typed = req.reviewCwd !== undefined && toolName.startsWith('mcp:');
+      if (entries.length > 8) incomplete = true;
+      const lines = entries
         .slice(0, 8)
         .map(([k, v]) => {
-          const raw = typeof v === 'string' ? v : JSON.stringify(v);
-          // 键名即敏感 → 整值打码(maskSecrets 只认 k=v/JSON 形态,盖不住裸值)
-          const val = secretKey.test(k) ? '***' : inlineSafe(maskSecrets(raw ?? '')).slice(0, 120);
-          return `${inlineSafe(k)}: ${val}`;
+          const sensitive = secretKey.test(k);
+          if (sensitive) incomplete = true;
+          // 按原始文本限长，再用 JSON 区分字符串与同形的布尔、数字和 null。
+          const raw = sensitive ? '***' : typeof v === 'string' ? mask(v) : json(v);
+          const val = clip(raw ?? '', 120);
+          if (typed) return `${JSON.stringify(mask(k))}: ${typeof v === 'string' ? JSON.stringify(val) : val}`;
+          return `${inline(k)}: ${inline(val)}`;
         });
-      const body = lines.length ? fenceSafe(lines.join('\n')).slice(0, 500) : '(no input)';
-      return { title, body: `\n\n\`\`\`\n${body}\n\`\`\`` };
+      if (entries.length > 8) lines.push('… [truncated]');
+      const body = lines.length ? clip(fenceSafe(lines.join('\n')), 500) : '(no input)';
+      return card(`\n\n\`\`\`\n${body}\n\`\`\``);
     }
   }
 }

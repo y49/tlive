@@ -1,5 +1,6 @@
 // src/kernel/daemon/permission-router.ts
 import { randomUUID } from 'node:crypto';
+import type { HookVendor } from '../hook/normalizer.js';
 import type { AskBatch } from '../permission/ask-renderer.js';
 
 /** Everything an AskUserQuestion card needs, carried as one unit: the whole
@@ -24,7 +25,7 @@ export interface PermissionRouterDeps {
    *  (Task 10) additionally selects the checkbox/Submit(N)/Skip layout over
    *  the single-pick numbered buttons — both are opaque booleans/arrays to
    *  this vendor-neutral layer, it never inspects toolName itself. */
-  sendToChat: (target: PermChat, card: { title: string; body: string; requestId: string; toolName: string; cwd: string; ask?: AskContext; agentId?: string }) => Promise<void>;
+  sendToChat: (target: PermChat, card: { title: string; body: string; requestId: string; toolName: string; cwd: string; ask?: AskContext; agentId?: string; syncOnly?: boolean }) => Promise<void>;
   /** `key` — the session's registry identity (see requestPermission's `key` opt), NOT the real cwd.
    *  Mutes the IM card ONLY (desktop toast / dashboard stay live) — it no longer
    *  defers the whole approval on its own (see requestPermission). */
@@ -44,7 +45,7 @@ export interface PermissionRouterDeps {
    *  several questions and the answer must be built by spreading the original
    *  input (see ask-renderer); passing a flattened single question here is
    *  what silently dropped questions 2..N. */
-  renderCard: (req: { toolName: string; input: unknown }) => { title: string; body: string; ask?: AskContext };
+  renderCard: (req: { toolName: string; input: unknown; reviewCwd?: string }) => { title: string; body: string; ask?: AskContext; incomplete?: boolean };
   /** Fired when a card is created & sent (session enters waiting-approval).
    *  `key` and `cwd` are carried as two separate, explicit fields — never
    *  collapse them back into one. `key` is the session's registry identity
@@ -52,7 +53,7 @@ export interface PermissionRouterDeps {
    *  directory, threaded through only for the registry's display field
    *  (label = basename(cwd)). Conflating them here is exactly the bug this
    *  split fixes (see resolveKey in bootstrap.ts). */
-  onPending?: (p: { key: string; cwd: string; requestId: string; title: string; body: string; toolName: string; input: unknown; ask?: AskContext }) => void;
+  onPending?: (p: { key: string; cwd: string; requestId: string; title: string; body: string; toolName: string; input: unknown; ask?: AskContext; syncOnly?: boolean }) => void;
   /** Fired when a request is handed straight back to the vendor instead of being
    *  held — today only the sub-agent pass-through. The point is that tlive is
    *  holding the whole request at that instant (tool, input, agentId) while the
@@ -126,7 +127,12 @@ const TIMEOUT_DENY_MESSAGE = 'Approval timed out — no one answered within the 
 /** Unanswered request auto-defers after this (s). Must be < shim IPC (590s) < hook timeout (600s). */
 const PERMISSION_TIMEOUT_SEC = 580;
 
+const DELIVERY_TIMEOUT_MS = 10_000;
+
 interface PendingEntry {
+  localReview?: boolean;
+  syncOnly?: boolean;
+  grant?: string;
   resolve: (d: { decision: Decision; message?: string; updatedInput?: unknown }) => void;
   key: string;
   toolName: string;
@@ -142,6 +148,8 @@ function fieldMatches(a: string | undefined, b: string | undefined): boolean {
 }
 
 export class PermissionRouter {
+  // 外层按注册键撤销，内层用元组编码避免不同来源或代理的同名工具碰撞。
+  private grants = new Map<string, Set<string>>();
   private pending = new Map<string, PendingEntry>();
   /** requestId → which surface settled it, read once by requestPermission when
    *  its await returns. Set by whoever resolves; absent means nothing claimed it. */
@@ -156,7 +164,7 @@ export class PermissionRouter {
    *  Keeping them as two required, separate fields is the whole point of this
    *  split — collapsing them back into one is the bug (see bootstrap.ts's
    *  resolveKey doc comment). */
-  async requestPermission(opts: { key: string; cwd: string; toolName: string; input: unknown; permissionMode?: string; timeoutSec?: number; sessionId?: string; agentId?: string; headless?: boolean; onAbandoned?: (cb: () => void) => void }): Promise<{ decision: Decision; message?: string; updatedInput?: unknown }> {
+  async requestPermission(opts: { key: string; cwd: string; toolName: string; input: unknown; permissionMode?: string; timeoutSec?: number; vendor?: HookVendor; sessionId?: string; agentId?: string; headless?: boolean; graceSec?: number; syncOnly?: boolean; onAbandoned?: (cb: () => void) => void }): Promise<{ decision: Decision; message?: string; updatedInput?: unknown; explicitlyApproved?: true }> {
     // Identity only — the tool input can carry secrets and never goes to the log.
     const who = {
       key: opts.key,
@@ -171,6 +179,17 @@ export class PermissionRouter {
     const pd = this.deps.policyDecide({ toolName: opts.toolName, input: opts.input, permissionMode: opts.permissionMode });
     if (pd.decision === 'allow') {
       outcome('policy-allow', { ...(pd.reason ? { policyReason: pd.reason } : {}) });
+      return { decision: 'allow' };
+    }
+
+    const grant = typeof opts.sessionId === 'string' && opts.sessionId.trim()
+      && typeof opts.toolName === 'string' && opts.toolName.trim() && opts.toolName !== '(unknown)'
+      && opts.toolName !== 'call_mcp_tool' && !opts.toolName.startsWith('antigravity:')
+      && (!opts.toolName.startsWith('mcp:') || /^mcp:[^/\s]+\/[^/\s]+$/.test(opts.toolName))
+      ? JSON.stringify([opts.vendor ?? 'claude', opts.sessionId, opts.agentId ?? null, opts.toolName])
+      : undefined;
+    if (grant && this.grants.get(opts.key)?.has(grant)) {
+      outcome('policy-allow', { policyReason: 'session-tool' });
       return { decision: 'allow' };
     }
 
@@ -217,17 +236,27 @@ export class PermissionRouter {
     }
 
     const requestId = randomUUID();
-    const { title, body, ask } = this.deps.renderCard({ toolName: opts.toolName, input: opts.input });
+    const agy = opts.vendor === 'antigravity';
+    const preview = this.deps.renderCard({ toolName: opts.toolName, input: opts.input, ...(agy ? { reviewCwd: opts.cwd } : {}) });
+    const { title, ask } = preview;
+    // 身份与预览必须同时可靠。IM、看板和迟到的旧客户端共用这份待审记录。
+    const localReview = agy && (!grant || !!preview.incomplete);
+    const body = localReview
+      ? `Review locally: ${!grant ? 'session or tool details are incomplete' : 'preview is truncated or masked'}.${preview.body}`
+      : preview.body;
+    let windowTimer: NodeJS.Timeout | undefined;
+    let sendTimer: NodeJS.Timeout | undefined;
     const result = await new Promise<{ decision: Decision; message?: string; updatedInput?: unknown }>((resolve) => {
       this.pending.set(requestId, {
-        resolve,
+        resolve, localReview, grant: localReview ? undefined : grant, syncOnly: opts.syncOnly,
         key: opts.key,
         toolName: opts.toolName,
         ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
         ...(opts.agentId ? { agentId: opts.agentId } : {}),
       });
-      outcome('held', { requestId, chatTargets: targets.length, webUsable, localUsable, graceSec: this.deps.graceSec(), windowSec: opts.timeoutSec ?? PERMISSION_TIMEOUT_SEC });
-      setTimeout(() => {
+      const effectiveGrace = opts.syncOnly ? 0 : opts.graceSec ?? this.deps.graceSec();
+      outcome('held', { requestId, chatTargets: targets.length, webUsable, localUsable, graceSec: effectiveGrace, windowSec: opts.timeoutSec ?? PERMISSION_TIMEOUT_SEC });
+      windowTimer = setTimeout(() => {
         if (this.pending.has(requestId)) {
           this.pending.delete(requestId);
           this.resolvedBy.set(requestId, 'timeout');
@@ -252,42 +281,50 @@ export class PermissionRouter {
       this.deps.onPending?.({
         key: opts.key, cwd: opts.cwd, requestId, title, body, toolName: opts.toolName, input: opts.input,
         ...(ask ? { ask } : {}),
+        ...(opts.syncOnly ? { syncOnly: true } : {}),
       });
       // IM 卡走 grace:开火时 pending 还在才发。cancel()/answer() 都先 delete
       // 再 resolve,所以这一句就是权威判据,不需要额外的取消令牌。
       const push = (): void => {
         if (!this.pending.has(requestId)) return;
-        if (this.deps.isMuted(opts.key)) return; // grace 期间 mute 了 → 尊重
-        for (const t of targets) {
-          // card.cwd carries `key` (not the real directory) — the label tag
-          // lookup and reply-routing map (bootstrap.ts's sessionTag/rememberMsg)
-          // both index by registry key, same convention as hook.notify/
-          // hook.continue.request elsewhere in bootstrap.ts.
-          // A failed send used to be swallowed outright. It must be logged: the
-          // request stays held with one fewer answer surface than the `held` line
-          // above advertised, and without this line the single most likely cause
-          // of "the card never arrived" leaves no trace anywhere — which is
-          // exactly how an oversized Telegram callback_data (see toolNameFor)
-          // went unnoticed. Still non-fatal: the local dialog is unaffected and
-          // the other targets/dashboard may well have gone out.
-          void this.deps.sendToChat(t, { title, body, requestId, toolName: opts.toolName, cwd: opts.key, ...(ask ? { ask } : {}), ...(opts.agentId ? { agentId: opts.agentId } : {}) })
-            .catch((e: unknown) => {
-              this.deps.log?.('permission.card.undelivered', {
-                ...who, requestId, channel: t.channel, error: e instanceof Error ? e.message : String(e),
-              });
-            });
-        }
+        // 同步 hook 没有并行本地框。任一路已送达或仍可用看板时，继续等待正常审批窗口。
+        const releaseIfUnreachable = (reason: 'delivery-timeout' | 'undelivered'): void => {
+          if (!opts.syncOnly || !this.pending.has(requestId)) return;
+          if (this.deps.hasWebClients() || this.deps.hasLocalAnswerPath()) return;
+          this.pending.delete(requestId);
+          this.resolvedBy.set(requestId, reason);
+          resolve({ decision: 'defer' });
+        };
+        if (!targets.length || this.deps.isMuted(opts.key)) return releaseIfUnreachable('undelivered');
+        if (opts.syncOnly) sendTimer = setTimeout(() => releaseIfUnreachable('delivery-timeout'), DELIVERY_TIMEOUT_MS).unref();
+        let failures = 0;
+        const deliver = async (target: PermChat): Promise<void> => {
+          try {
+            // IM 回复和标签均使用注册键定位会话。
+            await this.deps.sendToChat(target, { title, body, requestId, toolName: opts.toolName, cwd: opts.key, ...(ask ? { ask } : {}), ...(opts.agentId ? { agentId: opts.agentId } : {}), ...(opts.syncOnly ? { syncOnly: true } : {}) });
+            if (opts.syncOnly) clearTimeout(sendTimer);
+          } catch {
+            this.deps.log?.('permission.card.undelivered', { requestId, channel: target.channel, error: 'send-failed' });
+            if (++failures === targets.length) releaseIfUnreachable('undelivered');
+          }
+        };
+        for (const target of targets) void deliver(target);
       };
-      const grace = this.deps.graceSec();
-      if (grace > 0) setTimeout(push, grace * 1000).unref();
+      if (effectiveGrace > 0) sendTimer = setTimeout(push, effectiveGrace * 1000).unref();
       else push();
     });
+    clearTimeout(windowTimer);
+    clearTimeout(sendTimer);
     // `by` is the answer surface that won the race — the single most useful field
     // when the question is "did the terminal or the phone settle this one".
     const by = this.resolvedBy.get(requestId) ?? 'unknown';
     this.resolvedBy.delete(requestId);
     this.deps.log?.('permission.resolved', { ...who, requestId, decision: result.decision, by });
     this.deps.onResolved?.({ key: opts.key, cwd: opts.cwd, requestId, decision: result.decision, ...(result.message ? { message: result.message } : {}), ...(result.updatedInput !== undefined ? { updatedInput: result.updatedInput } : {}) });
+    // 仅标记身份明确、由用户本次批准的工具。策略、会话记忆和信任开关均保留原生检查。
+    if (agy && !localReview && by === 'remote' && result.decision === 'allow') {
+      return { ...result, explicitlyApproved: true };
+    }
     return result;
   }
 
@@ -296,29 +333,51 @@ export class PermissionRouter {
     return this.pending.size;
   }
 
+  requiresLocalReview(requestId: string): boolean {
+    return this.pending.get(requestId)?.localReview === true;
+  }
+
+  canGrant(requestId: string): boolean {
+    return !!this.pending.get(requestId)?.grant;
+  }
+
+  isPending(requestId: string): boolean {
+    return this.pending.has(requestId);
+  }
+
   /** Held requests carrying an agentId — i.e. sub-agent requests currently held
    *  under the `all` posture. Used to gate the "dropping out of `all` leaves
    *  already-held sub-agent requests stranded" IM notice: `all` is the only
    *  rung that holds sub-agent requests at all, so a lower rung can only ever
    *  strand ones that were held before the switch. A held main-session request
-   *  (no agentId) is never counted — it always has a parallel local dialog, so
-   *  a posture drop never strands it. */
+   *  (no agentId) is never counted here. See heldSyncCount for synchronous hooks. */
   heldSubagentCount(): number {
     let n = 0;
     for (const e of this.pending.values()) if (e.agentId) n++;
     return n;
   }
 
-  /** Tool name of a still-pending request, for the "Always allow <tool>" button.
-   *  That button cannot carry the name in its own payload: Telegram caps
-   *  callback_data at 64 bytes and rejects the WHOLE message if any button is
-   *  over, which `allowtool:<uuid>:<toolName>` is for every name longer than 17
-   *  characters — i.e. every `mcp__<server>__<tool>`. The requestId identifies
-   *  the request anyway, so the name is looked up here instead. Undefined once
-   *  the request has been answered or abandoned; callers must read it BEFORE
-   *  answer(), which drops the entry. */
-  toolNameFor(requestId: string): string | undefined {
-    return this.pending.get(requestId)?.toolName;
+  heldSyncCount(): number {
+    let n = 0;
+    for (const entry of this.pending.values()) if (entry.syncOnly) n++;
+    return n;
+  }
+
+  /** 只使用服务端待审记录，缺少可靠身份时只批准本次。 */
+  answerAlways(requestId: string): boolean {
+    const entry = this.pending.get(requestId);
+    if (!entry || !this.answer(requestId, true)) return false;
+    if (entry.grant) {
+      const tools = this.grants.get(entry.key) ?? new Set<string>();
+      tools.add(entry.grant);
+      this.grants.set(entry.key, tools);
+    }
+    return true;
+  }
+
+  clearGrants(key?: string): void {
+    if (key === undefined) this.grants.clear();
+    else this.grants.delete(key);
   }
 
   /** True when a held request exists for this session — the daemon's dedupe
@@ -359,8 +418,10 @@ export class PermissionRouter {
    *  (echo questions + answers),CC 据此把工具当"已回答"正常跑,自己生成干净
    *  反馈 —— 不再是 deny+message 的 Error 外壳(见 ask-renderer)。 */
   answer(requestId: string, approved: boolean, message?: string, updatedInput?: unknown): boolean {
+    if (typeof approved !== 'boolean') return false;
     const e = this.pending.get(requestId);
     if (!e) return false;
+    if (approved && e.localReview) return this.handBack(requestId);
     this.pending.delete(requestId);
     this.resolvedBy.set(requestId, 'remote');
     e.resolve({ decision: approved ? 'allow' : 'deny', ...(message ? { message } : {}), ...(updatedInput !== undefined ? { updatedInput } : {}) });
@@ -388,10 +449,11 @@ export class PermissionRouter {
    *  matchAgent 三态:undefined = 任意 agent(prompt/stop 清场);null = 仅主
    *  会话的卡(回答者是主会话,不得误放子 agent 的同 tool 卡);字符串 = 仅该
    *  agent 的卡。Never auto-allows —— 释放只是 {} pass-through。 */
-  cancel(opts: { key: string; toolName?: string; sessionId?: string; matchAgent?: string | null }): number {
+  cancel(opts: { key: string; toolName?: string; sessionId?: string; matchAgent?: string | null; skipSync?: boolean }): number {
     let n = 0;
     for (const [rid, e] of [...this.pending]) {
       if (e.key !== opts.key) continue;
+      if (opts.skipSync && e.syncOnly) continue;
       if (opts.toolName !== undefined && e.toolName !== opts.toolName) continue;
       if (!fieldMatches(e.sessionId, opts.sessionId)) continue;
       if (opts.matchAgent !== undefined && e.agentId !== (opts.matchAgent ?? undefined)) continue;

@@ -11,7 +11,7 @@ const token = new URLSearchParams(location.search).get('token') ?? '';
 
 type Status = 'active' | 'waiting-approval' | 'waiting-input' | 'idle';
 interface AskInfo { question: string; header?: string; options: Array<{ label: string; description?: string }>; multiSelect: boolean }
-interface Pending { requestId: string; title: string; body: string; toolName?: string; local?: boolean; ask?: AskInfo; seenAt: number; answerKind?: 'approve' | 'answer' }
+interface Pending { requestId: string; title: string; body: string; toolName?: string; local?: boolean; syncOnly?: boolean; localReview?: boolean; ask?: AskInfo; seenAt: number; answerKind?: 'approve' | 'answer' }
 interface SessionView {
   id: string; label: string; cwd: string;
   kind: 'wrapped' | 'hook'; status: Status;
@@ -34,6 +34,7 @@ type Frame =
   | { type: 'session-upsert'; session: SessionView }
   | { type: 'session-remove'; id: string };
 type Action =
+  | { type: 'handback'; requestId: string }
   | { type: 'approve'; requestId: string; approved: boolean; alwaysAllowTool?: string }
   | { type: 'ask'; requestId: string; picks: number[]; text?: string; skip?: boolean }
   | { type: 'reply'; requestId: string; text: string }
@@ -126,10 +127,11 @@ const askPicks = new Map<string, Set<number>>();
  *  here — bold, italic, inline code — and nothing else: this is a card body,
  *  not a document. Input is already HTML-escaped by the caller. */
 function inline(escaped: string): string {
-  return escaped
-    .replace(/`([^`]+)`/g, '<span class="k">$1</span>')
+  return escaped.split(/(`[^`]+`)/g).map((part, i) => i % 2
+    ? `<span class="k">${part.slice(1, -1)}</span>`
+    : part
     .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')   // bold first, so it consumes paired **
-    .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
+    .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>')).join('');
 }
 
 function renderApprovalBody(body: string): string {
@@ -144,7 +146,9 @@ function renderApprovalBody(body: string): string {
       if (raw.startsWith('-')) { out.push(`<span class="d-del">${line}</span>`); continue; }
       if (raw.startsWith('@@')) { out.push(`<span class="d-hunk">${line}</span>`); continue; }
     } else if (fence === 'bash') { out.push(`<span class="d-cmd">${line}</span>`); continue; }
-    if (raw.includes('⚠️')) { out.push(`<span class="d-del">${inline(line).replace(/\*\*/g, '')}</span>`); continue; }
+    // 工具参数和文件正文必须逐字显示，不能把星号或反引号再次解释为排版。
+    if (fence !== null) { out.push(line); continue; }
+    if (raw.includes('⚠️')) { out.push(`<span class="d-del">${inline(line)}</span>`); continue; }
     out.push(inline(line));
   }
   return out.join('\n');
@@ -162,7 +166,7 @@ function palette(s: SessionView): Palette {
     // not the word. A question and an approval sit at the same rank and read
     // differently, so the card and its badge agree instead of contradicting
     // each other.
-    case 'waiting-approval': return WAITING(s.pending?.answerKind === 'answer' ? 'answer' : 'approve');
+    case 'waiting-approval': return WAITING(s.pending?.localReview ? 'review locally' : s.pending?.answerKind === 'answer' ? 'answer' : 'approve');
     case 'waiting-input': return WAITING('reply');
     default: return IDLE;
   }
@@ -381,12 +385,18 @@ function card(s: SessionView): HTMLElement {
     ok.onclick = () => send({ type: 'approve', requestId: rid, approved: true });
     const no = document.createElement('button'); no.className = 'btn no'; no.textContent = '❌ Deny';
     no.onclick = () => send({ type: 'approve', requestId: rid, approved: false });
-    actions.append(ok, no);
-    if (tool) {
-      const al = document.createElement('button'); al.className = 'btn ok'; al.textContent = `Always ${tool}`;
-      al.title = 'Allow now AND auto-allow this tool until the daemon restarts';
+    if (!s.pending.localReview) actions.append(ok);
+    actions.append(no);
+    if (tool && !s.pending.localReview) {
+      const al = document.createElement('button'); al.className = 'btn ok'; al.textContent = `Allow ${tool} in tlive this session`;
+      al.title = 'Allow in tlive until /trust off or restart. Native checks still apply.';
       al.onclick = () => send({ type: 'approve', requestId: rid, approved: true, alwaysAllowTool: tool });
       actions.append(al);
+    }
+    if (s.pending.syncOnly || s.pending.localReview) {
+      const back = document.createElement('button'); back.className = 'btn'; back.textContent = 'Answer locally';
+      back.onclick = () => send({ type: 'handback', requestId: rid });
+      actions.append(back);
     }
   }
 

@@ -36,6 +36,9 @@ export interface KernelConfig {
   policy?: PolicyConfig;
   approvals?: ApprovalsConfig;
   daemon?: { socketPath?: string; healthPort?: number; autoStart?: boolean };
+  /** Codex 集成配置。companion=false 时不拉起后台 `codex app-server --listen unix://`,
+   *  改由 `~/.codex/hooks.json` 统一上报(避免与 Orca/终端重复推送)。 */
+  codex?: { companion?: boolean };
   /** 姿态梯子:off | notify | full | all,见 kernel/config/mode.ts。
    *  缺省时按 'notify' 处理(见 hook.ts readMode / effectiveMode)。 */
   mode?: ShimMode;

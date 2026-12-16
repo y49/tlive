@@ -22,6 +22,8 @@ export type SessionKind = 'wrapped' | 'hook';
 
 export interface PendingApproval {
   requestId: string;
+  syncOnly?: boolean;
+  localReview?: boolean;
   /** Which word a surface should use for this one: a yes-or-no decision, or a
    *  question waiting for an answer. Both share the `waiting-approval` status,
    *  because both are genuinely blocked and belong at the same rank — but the

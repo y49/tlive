@@ -53,7 +53,7 @@ tlive run claude   # (optional) wrap the session → live web terminal + preview
 
 Scan the QR once — the dashboard lists every session and streams each run.
 Turn on remote approval (`tlive mode full`) and, when a tool call needs
-approval, your IM gets a card with **Allow / Deny / Always-allow** buttons and
+approval, your IM gets a card with **Allow / Deny / Allow for this session** buttons and
 the web card lights up red.
 
 ## The two integration levels
@@ -80,8 +80,8 @@ continue" line makes the distinction moot for what you actually do.
 
 - **Posture — `off` / `notify` (default) / `full` / `all`.** One coarse
   switch that sits above every fine toggle, in escalation order (how much
-  tlive intercepts). **`off`** makes every hook a no-op (kill switch — no
-  gating, notifications, monitoring, or daemon autostart). **`notify`**
+  tlive intercepts). **`off`** skips remote gating, notifications and monitoring.
+  Antigravity PreToolUse still returns `ask` for native handling. **`notify`**
   (default) watches and notifies but the shim can never hold or block an
   approval — every prompt stays 100% native (your local terminal dialog, or
   CC's own auto-deny when headless); when a prompt is waiting at the terminal
@@ -123,9 +123,8 @@ continue" line makes the distinction moot for what you actually do.
     Telegram cards stay restrained (bold titles, plain-text buttons; the only
     emoji anywhere is `⚠️` on a risky flag / error), with expandable quotes for
     long diffs — use a recent Telegram app for best rendering.
-  - **Power toggles** — **"Always allow \<tool\>"** grants a per-tool pass
-    (in-memory, cleared on restart; on Claude Code it answers the native dialog
-    for you remotely); `/trust on|off` pauses approvals entirely.
+  - **Power toggles** -- A tool grant applies only to the current Agent session.
+    `/trust on` auto-allows globally. `/trust off` and daemon restarts clear both.
   - **Sub-agents pass through by default** — on `full`, tlive returns `{}` and
     lets CC handle a backgrounded/async sub-agent natively, so its terminal
     dialog still appears exactly as it would without tlive. **`tlive mode
@@ -196,8 +195,8 @@ vendor's **own plugin manager**:
 The Claude Code plugin bundles the 9 hook events, a `tlive` skill (usage,
 diagnostics, security model, under the `/tlive:*` namespace), and slash
 commands `/tlive:url` and `/tlive:status`. The Codex plugin ships only the
-skill — Codex has no hooks and needs none; its integration is the
-app-server companion (see below). The vendor **copies** the plugin into its
+skill. The default Codex integration uses the app-server companion.
+The vendor **copies** the plugin into its
 own cache (`~/.claude/plugins/cache` for Claude Code,
 `$CODEX_HOME/plugins/cache/tlive/tlive/local/` for Codex) — after upgrading
 `tlive` itself, re-run `tlive setup --hooks-only` to refresh that copy.
@@ -234,8 +233,12 @@ through it interactively (Codex has no slash commands; use the phrase).
 
 ## Codex: the app-server companion
 
-Codex has no hooks and no trust step — the entire Claude-style hooks/trust
-dance above doesn't apply. Instead, `tlive` attaches to a `codex
+For **Orca and Antigravity**, follow the [manual hook guide](docs/manual-hooks.md#codex-and-antigravity).
+Setup installs no hooks for these hosts. For Codex hooks, set `codex.companion`
+to `false`, restart tlive and review each command in `/hooks`. Hook completion
+cards are notifications only and cannot resume a turn.
+
+By default, `tlive` attaches to a `codex
 app-server --listen unix://…` process: it adopts one already listening on
 tlive's socket path, or starts one (detached, with respawn/backoff) if none
 is there. Any `codex` TUI you run **auto-attaches** to that socket — this
@@ -293,8 +296,8 @@ layer for sessions you already run.
 - **IM inbound**: fail-closed. Messages/button-taps are dropped unless they
   come from the configured chat; add `allowedSenders` for per-user hardening
   in group chats.
-- **`/trust on` and "Always allow"** are power tools: they auto-approve.
-  Both are in-memory and cleared on daemon restart. Prefer per-tool grants
+- **`/trust on` and session tool grants** auto-approve. Both are in-memory
+  and cleared by `/trust off` or a daemon restart. Prefer per-tool grants
   over `/trust`. Your own `permissions.deny` in Claude settings always wins —
   hooks cannot override it.
 - **Fallback is silence**: no configured chat, timeout, or a daemon that's
@@ -302,13 +305,12 @@ layer for sessions you already run.
   tlive weren't there. On Claude Code the local dialog is live the whole
   time anyway (parallel channels), so "fallback" just means the remote card
   goes quiet.
-- **Codex approvals are fail-safe by construction** — the native prompt is
-  never blocked waiting on tlive (no window, nothing to time out); if the
-  companion is unreachable Codex just runs its own local approval flow and
-  `tlive status` reports `codex: app-server companion unreachable —
-  approvals local-only`. When the companion is up, the remote card and the
-  native prompt race — first answer wins, same semantics as Claude Code's
-  parallel channel.
+- **Codex companion** approvals race the native prompt. **Codex and Antigravity
+  hooks** wait synchronously in remote approval mode. Select **Answer at the
+  terminal instead** on the card to hand back control. Changing modes affects
+  future requests. Settle pending cards separately.
+  Antigravity cards marked **Review locally** support denial or handback
+  when the operation cannot be fully verified from the preview.
 
 ## CLI
 
@@ -320,8 +322,7 @@ tlive logs [-f]        tail the daemon log
 tlive run <cmd> …      wrap a process: local terminal + web terminal
 tlive url              print the dashboard URL + QR (when a full-screen app hid the run banner)
 tlive mode off|notify|full|all   set posture (see "What's in the box"); takes effect on the next hook
-tlive hook <event>     hook shim (called by Claude Code, not by you;
-                        Codex has no hooks — see the app-server companion)
+tlive hook [--codex|--antigravity] <event>     vendor hook shim
 ```
 
 `setup`, `start`, `stop`, `status`, `logs`, `run`, `url`, `hook` are the

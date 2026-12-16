@@ -48,12 +48,40 @@ describe('plugin hooks.json ↔ shim event list', () => {
 });
 
 describe('docs/manual-hooks.md ↔ plugin hooks.json', () => {
-  it('the doc\'s fenced hooks block is byte-for-byte semantically equal to the shipped hooks.json', () => {
-    const doc = readFileSync(MANUAL_HOOKS_PATH, 'utf-8');
-    const fences = [...doc.matchAll(/```json\n([\s\S]*?)```/g)].map((m) => m[1]);
-    const withHooks = fences.filter((f) => f.includes('"hooks"') && f.includes('tlive hook'));
-    expect(withHooks.length, 'manual-hooks.md must carry exactly one hooks config block').toBe(1);
-    expect(JSON.parse(withHooks[0])).toEqual(JSON.parse(readFileSync(HOOKS_JSON_PATH, 'utf-8')));
+  const doc = readFileSync(MANUAL_HOOKS_PATH, 'utf-8');
+  const fences = [...doc.matchAll(/```json\n([\s\S]*?)```/g)].map((m) => m[1]);
+  const withHooks = fences.filter((f) => f.includes('"hooks"') && f.includes('tlive hook'));
+
+  it('the Claude block is semantically equal to the shipped hooks.json', () => {
+    expect(withHooks).toHaveLength(3);
+    const claude = withHooks.filter((f) => !f.includes('tlive hook --'));
+    expect(claude).toHaveLength(1);
+    expect(JSON.parse(claude[0])).toEqual(JSON.parse(readFileSync(HOOKS_JSON_PATH, 'utf-8')));
+  });
+
+  it('maps the manual Codex and Antigravity events to synchronous vendor commands', () => {
+    const codex = JSON.parse(withHooks.find((f) => f.includes('tlive hook --codex'))!).hooks;
+    const agy = JSON.parse(withHooks.find((f) => f.includes('tlive hook --antigravity'))!).tlive;
+    const handler = (vendor: string, event: string, timeout?: number) => ({
+      type: 'command', command: `tlive hook --${vendor} ${event}`, ...(timeout ? { timeout } : {}),
+    });
+    const group = (event: string, timeout?: number) => [{ hooks: [handler('codex', event, timeout)] }];
+    expect(codex).toEqual({
+      SessionStart: group('session-start'),
+      UserPromptSubmit: group('user-prompt-submit'),
+      PermissionRequest: group('permission-request', 86400),
+      PostToolUse: group('post-tool-use'),
+      Stop: group('stop'),
+      Interrupt: group('interrupt', 3),
+      SessionEnd: group('session-end', 3),
+    });
+    expect(agy).toEqual({
+      SessionStart: [handler('antigravity', 'session-start')],
+      PreInvocation: [handler('antigravity', 'user-prompt-submit')],
+      PreToolUse: [{ matcher: 'run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|call_mcp_tool', hooks: [handler('antigravity', 'permission-request', 3600)] }],
+      PostToolUse: [{ matcher: '*', hooks: [handler('antigravity', 'post-tool-use')] }],
+      Stop: [handler('antigravity', 'stop')],
+    });
   });
 });
 

@@ -11,6 +11,7 @@ describe('setup --hooks-only (plugin orchestration)', () => {
       const { runSetup } = await import('../setup');
       await runSetup(['--hooks-only']);
       expect(outs.join('')).toMatch(/⚠/);
+      expect(outs.join('')).toMatch(/Codex.*Antigravity.*docs\/manual-hooks\.md/);
     } finally { process.env.PATH = prevPath; w.mockRestore(); }
   });
 });

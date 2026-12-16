@@ -5,7 +5,7 @@ import { AskFlow } from '../ask-flow.js';
 import { parseAskBatch } from '../../permission/ask-renderer.js';
 import { createEditQueue } from '../edit-queue.js';
 import type { IncomingEnvelope, IMAdapter, OutgoingMessage } from '../../contracts/im-adapter.js';
-import type { PermissionRouter } from '../permission-router.js';
+import { PermissionRouter } from '../permission-router.js';
 import type { ContinueBroker } from '../../permission/continue-broker.js';
 import { STALE_CARD_NOTICE } from '../bootstrap.js';
 
@@ -30,7 +30,7 @@ const baseDeps = (over: Partial<InboundHandlerDeps> = {}): InboundHandlerDeps =>
   return {
     senderGuard: new SenderGuard([]),
     imBy: () => undefined,
-    permissionRouter: { answer: vi.fn(), requestPermission: vi.fn() } as unknown as PermissionRouter,
+    permissionRouter: { answer: vi.fn(), requestPermission: vi.fn(), heldSyncCount: () => 0 } as unknown as PermissionRouter,
     continueBroker: { answer: vi.fn().mockReturnValue(false), request: vi.fn(), onRequest: vi.fn() } as unknown as ContinueBroker,
     takeLatestContinueId: () => null,
     setMuted: vi.fn(),
@@ -39,7 +39,6 @@ const baseDeps = (over: Partial<InboundHandlerDeps> = {}): InboundHandlerDeps =>
     getMode: () => 'full',
     setMode: vi.fn(),
     heldSubagentCount: () => 0,
-    addAllowTool: vi.fn(),
     resolveReply: () => undefined,
     sessionInfo: () => undefined,
     listSessions: () => [],
@@ -428,7 +427,7 @@ describe('InboundHandler', () => {
     const h = new InboundHandler(baseDeps({
       imBy: () => makeAdapter([]),
       setTrust,
-      permissionRouter: { answer: permAnswer, requestPermission: vi.fn() } as unknown as PermissionRouter,
+      permissionRouter: { answer: permAnswer, requiresLocalReview: () => false, requestPermission: vi.fn() } as unknown as PermissionRouter,
     }));
     await h.handle(envelope({ text: 'pause:REQ123' }));
     expect(setTrust).toHaveBeenCalledWith(true);
@@ -507,43 +506,39 @@ describe('reply-to routing & injection', () => {
   // The payload is requestId-only: Telegram caps callback_data at 64 bytes and
   // rejects the whole card if a button is over, which `:<toolName>` was for every
   // name longer than 17 characters. The name is resolved from the pending request.
-  it('allowtool:<rid> grants the tool named by the pending request and approves it', async () => {
-    const addAllowTool = vi.fn();
-    const permAnswer = vi.fn().mockReturnValue(true); // hit — a live pending
+  it('按真实待审记录授权，过期卡不能开启信任，模式降级说明交还方式', async () => {
     const msgs: Array<{ kind: string; text?: string }> = [];
-    const h = new InboundHandler(baseDeps({
-      imBy: () => makeAdapter(msgs),
-      addAllowTool,
-      permissionRouter: {
-        answer: permAnswer,
-        requestPermission: vi.fn(),
-        toolNameFor: (rid: string) => (rid === 'rid-1' ? 'mcp__codegraph__codegraph_status' : undefined),
-      } as never,
-    }));
-    await h.handle(envelope({ text: 'allowtool:rid-1' }));
-    expect(addAllowTool).toHaveBeenCalledWith('mcp__codegraph__codegraph_status');
-    expect(permAnswer).toHaveBeenCalledWith('rid-1', true);
-  });
-
-  it('allowtool: for a request that is already gone grants nothing and says the card is stale', async () => {
-    const addAllowTool = vi.fn();
-    const permAnswer = vi.fn().mockReturnValue(false);
-    const msgs: Array<{ kind: string; text?: string }> = [];
-    const h = new InboundHandler(baseDeps({
-      imBy: () => makeAdapter(msgs),
-      addAllowTool,
-      permissionRouter: {
-        answer: permAnswer,
-        requestPermission: vi.fn(),
-        toolNameFor: () => undefined,
-      } as never,
-    }));
-    await h.handle(envelope({ text: 'allowtool:rid-gone' }));
-    // Nothing to grant: without the payload suffix there is no way to know which
-    // tool a dead card meant, and guessing would hand out a standing allow.
-    expect(addAllowTool).not.toHaveBeenCalled();
-    expect(permAnswer).not.toHaveBeenCalled();
-    expect(msgs.some((m) => (m.text ?? '').length > 0)).toBe(true);
+    const setTrust = vi.fn();
+    const sendToChat = vi.fn().mockResolvedValue(undefined);
+    const permissionRouter = new PermissionRouter({
+      configuredChats: () => [{ channel: 'telegram', chatId: 'c1' }],
+      sendToChat, isMuted: () => false, hasWebClients: () => false, hasLocalAnswerPath: () => false,
+      graceSec: () => 0, policyDecide: () => ({ decision: 'ask' }), renderCard: () => ({ title: 't', body: '' }),
+    });
+    const h = new InboundHandler(baseDeps({ imBy: () => makeAdapter(msgs), permissionRouter, setTrust }));
+    const req = { key: '/w', cwd: '/w', sessionId: 's', toolName: 'Bash', input: {}, syncOnly: true };
+    await h.handle(envelope({ text: 'pause:expired' }));
+    expect(setTrust).not.toHaveBeenCalled();
+    const p = permissionRouter.requestPermission(req);
+    const id = sendToChat.mock.calls[0][1].requestId;
+    await h.handle(envelope({ text: '/mode notify' }));
+    expect(msgs.at(-1)?.text).toMatch(/1 .*synchronous.*terminal/i);
+    await h.handle(envelope({ text: 'allowtool:' + id }));
+    expect(await p).toEqual({ decision: 'allow' });
+    expect(msgs.at(-1)?.text).toContain('this session');
+    for (const action of ['allowtool:', 'pause:']) {
+      await h.handle(envelope({ text: action + id }));
+      expect(msgs.at(-1)?.text).toBe(STALE_CARD_NOTICE);
+    }
+    expect(setTrust).not.toHaveBeenCalled();
+    const next = permissionRouter.requestPermission(req);
+    expect(permissionRouter.pendingCount()).toBe(0);
+    expect(await next).toEqual({ decision: 'allow' });
+    permissionRouter.clearGrants();
+    const revoked = permissionRouter.requestPermission(req);
+    expect(permissionRouter.pendingCount()).toBe(1);
+    permissionRouter.settleAllPending();
+    await revoked;
   });
 });
 

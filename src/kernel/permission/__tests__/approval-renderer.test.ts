@@ -158,3 +158,14 @@ describe('summarizeToolCall', () => {
       .toBe(`Bash · TOKEN=abc123 ${long}`);
   });
 });
+
+it.each([
+  'Authorization=Bearer hidden_SAMPLE',
+  JSON.stringify({ 'api-key': 'hidden_SAMPLE' }),
+  JSON.stringify({ password: 'two"word_SAMPLE' }),
+  JSON.stringify({ password: 'two"word_SAMPLE', other: 'keep' }),
+])('masks compound authorization formats in %s', (input) => {
+  const masked = maskSecrets(input);
+  expect(masked).not.toContain('_SAMPLE');
+  if (input.includes('keep')) expect(masked).toContain('keep');
+});

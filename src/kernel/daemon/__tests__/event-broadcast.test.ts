@@ -434,6 +434,66 @@ describe('daemon → /ws/events downstream broadcast', () => {
     expect(edits[0].title).toContain('Denied');
   });
 
+  it('restores the earlier synchronous request on the only dashboard after handback', async () => {
+    writeFileSync(join(tmp, 'config.json'), JSON.stringify({ web: { port: 0 }, codex: { companion: false } }));
+    h = await bootstrapDaemon({ home: tmp });
+    const { frames, ws } = await openEventsWs();
+    const ask = (toolName: string) => request({ kind: 'hook.permission.request', cwd: '/repo', sessionId: 'sync',
+      vendor: 'codex', toolName, syncOnly: true, input: {} }, { socketPath: sock, timeoutMs: 6000 });
+    const a = ask('Bash');
+    const first = await waitFor(frames, x => x.session?.pending?.toolName === 'Bash');
+    const b = ask('Edit');
+    const second = await waitFor(frames, x => x.session?.pending?.toolName === 'Edit');
+    ws.send(JSON.stringify({ type: 'handback', requestId: second.session.pending.requestId }));
+    await b;
+    const restored = h.sessions.get(first.session.id);
+    ws.send(JSON.stringify({ type: 'handback', requestId: first.session.pending.requestId }));
+    await a;
+    expect(restored?.pending?.requestId).toEqual(first.session.pending.requestId);
+    expect(restored?.status).toBe('waiting-approval');
+  });
+
+  it('restores local-only previews and hands back legacy dashboard approvals without grants', async () => {
+    writeFileSync(join(tmp, 'config.json'), JSON.stringify({ web: { port: 0 }, codex: { companion: false } }));
+    h = await bootstrapDaemon({ home: tmp });
+    const { frames, ws } = await openEventsWs();
+    const ask = (content: string) => request({ kind: 'hook.permission.request', cwd: '/repo', sessionId: 'ag',
+      vendor: 'antigravity', syncOnly: true, toolName: 'Write', input: { file_path: '/repo/x', content } }, { socketPath: sock });
+    const a = ask('x'.repeat(801));
+    const first = await waitFor(frames, f => f.session?.pending?.localReview);
+    const b = ask('ok');
+    const second = await waitFor(frames, f => f.session?.pending?.toolName === 'Write');
+    ws.send(JSON.stringify({ type: 'handback', requestId: second.session.pending.requestId }));
+    await b;
+    const restored = h.sessions.get(first.session.id)?.pending;
+    expect(restored?.localReview).toBe(true);
+    expect(restored?.toolName).toBeUndefined();
+    ws.send(JSON.stringify({ type: 'approve', requestId: restored!.requestId, approved: true, alwaysAllowTool: 'Write' }));
+    expect(await a).toEqual({ kind: 'hook.permission.result', decision: 'defer' });
+    frames.length = 0;
+    const c = ask('next');
+    const fresh = await waitFor(frames, f => f.session?.pending?.toolName === 'Write');
+    ws.send(JSON.stringify({ type: 'approve', requestId: fresh.session.pending.requestId, approved: false }));
+    expect(await c).toMatchObject({ kind: 'hook.permission.result', decision: 'deny' });
+  });
+
+  it('allows synchronous dashboard handback without accepting stale tool grants', async () => {
+    writeFileSync(join(tmp, 'config.json'), JSON.stringify({ web: { port: 0 }, codex: { companion: false } }));
+    h = await bootstrapDaemon({ home: tmp });
+    const { frames, ws } = await openEventsWs();
+    await request({ kind: 'hook.event', vendor: 'codex', event: { event: 'session-start', cwd: '/repo', sessionId: 'sync' } }, { socketPath: sock });
+    ws.send(JSON.stringify({ type: 'approve', requestId: 'expired', approved: true, alwaysAllowTool: 'Bash' }));
+    // 收到下一帧才继续，确保过期操作已经过 WebSocket 入站处理。
+    ws.send(JSON.stringify({ type: 'mute', id: 'hook:codex:id:sync', muted: true }));
+    await waitFor(frames, x => x.session?.muted === true);
+    const pending = request({ kind: 'hook.permission.request', cwd: '/repo', sessionId: 'sync', toolName: 'Bash',
+      vendor: 'codex', syncOnly: true, input: { command: 'date' } }, { socketPath: sock, timeoutMs: 6000 });
+    const f = await waitFor(frames, x => x.session?.pending?.toolName === 'Bash');
+    expect(f.session.pending.syncOnly).toBe(true);
+    ws.send(JSON.stringify({ type: 'handback', requestId: f.session.pending.requestId }));
+    expect(await pending).toEqual({ kind: 'hook.permission.result', decision: 'defer' });
+  });
+
   it('web approve with alwaysAllowTool auto-allows the next request for that tool', async () => {
     writeFileSync(join(tmp, 'config.json'), JSON.stringify({ web: { port: 0 }, approvals: { continueGraceSec: 0 }, adapters: { telegram: { token: 't', chatIdAllowList: ['c1'] } } }));
     h = await bootstrapDaemon({ home: tmp, imAdapters: [makeFakeAdapter('telegram')] });
