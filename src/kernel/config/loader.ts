@@ -39,9 +39,20 @@ export interface KernelConfig {
   /** Codex 集成配置。companion=false 时不拉起后台 `codex app-server --listen unix://`,
    *  改由 `~/.codex/hooks.json` 统一上报(避免与 Orca/终端重复推送)。 */
   codex?: { companion?: boolean };
+  /** 显式指定本机 Orca 的私有数据目录才启用原生双端审批。 */
+  orca?: { profile?: string };
   /** 姿态梯子:off | notify | full | all,见 kernel/config/mode.ts。
    *  缺省时按 'notify' 处理(见 hook.ts readMode / effectiveMode)。 */
   mode?: ShimMode;
+}
+
+/** JSON 可能不符合静态类型。保留原配置，避免把非法名单覆盖成信任所有人的空数组。 */
+export function allowedSendersError(value: unknown): string | undefined {
+  if (!Array.isArray(value)) return 'allowedSenders';
+  for (const [i, sender] of value.entries()) {
+    if (sender?.channel !== 'telegram' && sender?.channel !== 'feishu') return `allowedSenders[${i}].channel`;
+    if (typeof sender.userId !== 'string' || !sender.userId.trim()) return `allowedSenders[${i}].userId`;
+  }
 }
 
 const DEFAULT: KernelConfig = { allowedSenders: [], adapters: {} };

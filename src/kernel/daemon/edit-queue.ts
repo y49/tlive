@@ -24,6 +24,41 @@
 // 生产者(inbound-handler.ts 的 asktoggle: 分支、bootstrap.ts 的 onResolved)
 // 必须都遵守"同步批量入队,不逐张 await"这一纪律,详见各自调用点的注释。
 
+import { setTimeout as delay } from 'node:timers/promises';
+import type { IMAdapter, OutgoingMessage } from '../contracts/im-adapter.js';
+
+// 仅识别可恢复的错误。SDK 异常可能携带完整请求和响应，日志只使用固定分类。
+function retryReason(error: unknown): string | undefined {
+  const err = error as { code?: unknown; status?: number; response?: { status?: number; data?: { code?: number } } } | null;
+  const status = err?.response?.status ?? err?.status;
+  const code = err?.response?.data?.code ?? err?.code;
+  if (status === 429 || ((status === undefined || status === 400) && code === 99991400)) return 'rate-limited';
+  if (status !== undefined) return [408, 500, 502, 503, 504].includes(status) ? 'http-transient' : undefined;
+  if (typeof code === 'string' && ['ECONNRESET', 'ECONNABORTED', 'ETIMEDOUT', 'EAI_AGAIN', 'EPIPE'].includes(code)) return 'network';
+  return undefined;
+}
+
+// 在原队列任务内重试同一份终态，不重新入队、发卡或触发审批。
+export async function editSettledCard(
+  adapter: IMAdapter, messageId: string, card: Extract<OutgoingMessage, { kind: 'card' }>,
+  log: (msg: string, fields: Record<string, unknown>) => void,
+): Promise<void> {
+  if (adapter.channel !== 'feishu') return adapter.edit(messageId, card);
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await adapter.edit(messageId, card);
+      return;
+    } catch (error) {
+      const reason = retryReason(error);
+      if (!reason || attempt === 3) {
+        log('permission.card.edit.failed', { channel: adapter.channel, attempt, reason: reason ?? 'non-retryable' });
+        return;
+      }
+      await delay(250 * attempt, undefined, { ref: false });
+    }
+  }
+}
+
 export interface EditQueue {
   /** 把 fn 排到 rid 队列尾部,等前一个(如果有)完成后再跑。返回的 Promise 在
    *  *这一个* fn 跑完后 resolve —— 不管 fn 是否抛错(容错同旧代码到处写的

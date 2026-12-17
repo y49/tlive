@@ -305,8 +305,11 @@ layer for sessions you already run.
   tlive weren't there. On Claude Code the local dialog is live the whole
   time anyway (parallel channels), so "fallback" just means the remote card
   goes quiet.
+- **Orca structured chats** can [mirror Codex and Antigravity prompts in Feishu](docs/manual-hooks.md#orca-native-approvals).
+  The first valid approval wins. Codex async choices send a quoted chat
+  message, so answer on one side to avoid simultaneous replies.
 - **Codex companion** approvals race the native prompt. **Codex and Antigravity
-  hooks** wait synchronously in remote approval mode. Select **Answer at the
+  hooks** default to waiting synchronously in remote approval mode. Select **Answer at the
   terminal instead** on the card to hand back control. Changing modes affects
   future requests. Settle pending cards separately.
   Antigravity cards marked **Review locally** support denial or handback

@@ -1,12 +1,14 @@
 // src/kernel/daemon/permission-router.ts
 import { randomUUID } from 'node:crypto';
 import type { HookVendor } from '../hook/normalizer.js';
-import type { AskBatch } from '../permission/ask-renderer.js';
+import { extractAskAnswer, type AskBatch } from '../permission/ask-renderer.js';
 
 /** Everything an AskUserQuestion card needs, carried as one unit: the whole
  *  parsed batch (a call can hold several questions) plus the raw tool input,
  *  which the answer is built by spreading. */
 export interface AskContext { batch: AskBatch; input: unknown }
+
+export type OrcaAction = 'allow' | 'deny' | 'stop';
 
 /** 'local' = 用户在本地终端答的;IPC 层映射成 'defer'(shim 输出 pass-through {})—— 绝不 auto-allow。
  *  'handback' = 用户在卡上点了 "Answer at the terminal instead":同样映射成
@@ -15,7 +17,7 @@ export interface AskContext { batch: AskBatch; input: unknown }
  *  'gone'  = 调用方(shim)在等待中异常死亡(会话被 Ctrl+C / 终端关闭)。终态,
  *           **不产生任何 wire 输出**(shim 已死,本就送不出去),仅用于把卡
  *           改写成 "Session ended" —— 卡必须说真话。 */
-export type Decision = 'allow' | 'deny' | 'defer' | 'local' | 'gone' | 'handback';
+export type Decision = OrcaAction | 'defer' | 'local' | 'gone' | 'handback';
 export interface PermChat { channel: string; chatId: string }
 
 export interface PermissionRouterDeps {
@@ -76,7 +78,7 @@ export interface PermissionRouterDeps {
    *  `Denied` 与 `Denied with guidance`。
    *  updatedInput:AskUserQuestion 的答案(allow + updatedInput.answers,见
    *  ask-renderer)—— 供结算卡回写"Answered: …"。 */
-  onResolved?: (p: { key: string; cwd: string; requestId: string; decision: Decision; message?: string; updatedInput?: unknown }) => void;
+  onResolved?: (p: { outcomeLabel?: string; key: string; cwd: string; requestId: string; decision: Decision; message?: string; updatedInput?: unknown }) => void;
   /** 发 IM 卡前的静默期(秒)。本地秒答的审批在此窗口内 cancel → 卡永不发出
    *  (键盘前零刷屏)。0 = 立即发。web 广播(onPending)不受影响。 */
   graceSec: () => number;
@@ -129,11 +131,35 @@ const PERMISSION_TIMEOUT_SEC = 580;
 
 const DELIVERY_TIMEOUT_MS = 10_000;
 
-interface PendingEntry {
+// 原生标识随待审记录一并回收，避免过期、交还或断线后残留第二份映射。
+interface NativeIds {
+  nativeRequestId?: number | string;
+  nativeItemId?: string;
+}
+
+export type OrcaSubmit = (action: OrcaAction, updatedInput?: unknown) =>
+  Promise<'accepted' | 'stale' | 'local' | 'unknown' | { localAnswers: Record<string, string> }>;
+
+function localAnswer(answers: Record<string, string>) {
+  return { decision: 'local' as const, outcomeLabel: 'Answered in Orca', updatedInput: { answers } };
+}
+
+// 只保留原卡的回写能力，交还后不再保留可操作的路由项。
+type OrcaResult = { decision: Decision; outcomeLabel?: string; answer: string | null };
+export type OrcaHandback = {
+  stopOptionId?: string;
+  active: boolean;
+  outcome: Promise<string | undefined>;
+};
+
+interface PendingEntry extends NativeIds {
+  settled?: Promise<OrcaResult>;
+  orcaHandback?: OrcaHandback;
+  orca?: boolean;
   localReview?: boolean;
   syncOnly?: boolean;
   grant?: string;
-  resolve: (d: { decision: Decision; message?: string; updatedInput?: unknown }) => void;
+  resolve: (d: { outcomeLabel?: string; decision: Decision; message?: string; updatedInput?: unknown }) => void;
   key: string;
   toolName: string;
   sessionId?: string;
@@ -164,7 +190,7 @@ export class PermissionRouter {
    *  Keeping them as two required, separate fields is the whole point of this
    *  split — collapsing them back into one is the bug (see bootstrap.ts's
    *  resolveKey doc comment). */
-  async requestPermission(opts: { key: string; cwd: string; toolName: string; input: unknown; permissionMode?: string; timeoutSec?: number; vendor?: HookVendor; sessionId?: string; agentId?: string; headless?: boolean; graceSec?: number; syncOnly?: boolean; onAbandoned?: (cb: () => void) => void }): Promise<{ decision: Decision; message?: string; updatedInput?: unknown; explicitlyApproved?: true }> {
+  async requestPermission(opts: NativeIds & { orcaSubmit?: OrcaSubmit; orcaHandback?: OrcaHandback; key: string; cwd: string; toolName: string; input: unknown; permissionMode?: string; timeoutSec?: number; vendor?: HookVendor; sessionId?: string; agentId?: string; headless?: boolean; graceSec?: number; syncOnly?: boolean; onAbandoned?: (cb: () => void) => void }): Promise<{ decision: Decision; message?: string; updatedInput?: unknown; explicitlyApproved?: true }> {
     // Identity only — the tool input can carry secrets and never goes to the log.
     const who = {
       key: opts.key,
@@ -176,13 +202,13 @@ export class PermissionRouter {
       this.deps.log?.('permission.outcome', { ...who, reason, ...extra });
 
     // Policy first: an auto-allow (read-only / trust switch) skips the card even when muted.
-    const pd = this.deps.policyDecide({ toolName: opts.toolName, input: opts.input, permissionMode: opts.permissionMode });
+    const pd = opts.orcaSubmit ? { decision: 'ask' } as const : this.deps.policyDecide({ toolName: opts.toolName, input: opts.input, permissionMode: opts.permissionMode });
     if (pd.decision === 'allow') {
       outcome('policy-allow', { ...(pd.reason ? { policyReason: pd.reason } : {}) });
       return { decision: 'allow' };
     }
 
-    const grant = typeof opts.sessionId === 'string' && opts.sessionId.trim()
+    const grant = !opts.orcaSubmit && typeof opts.sessionId === 'string' && opts.sessionId.trim()
       && typeof opts.toolName === 'string' && opts.toolName.trim() && opts.toolName !== '(unknown)'
       && opts.toolName !== 'call_mcp_tool' && !opts.toolName.startsWith('antigravity:')
       && (!opts.toolName.startsWith('mcp:') || /^mcp:[^/\s]+\/[^/\s]+$/.test(opts.toolName))
@@ -224,7 +250,7 @@ export class PermissionRouter {
     // — it just silences the IM card (see push() below); any live dashboard
     // client remains an independent answer path (the desktop toast is only a
     // pointer to it, never an answer surface itself).
-    const targets = this.deps.configuredChats();
+    const targets = this.deps.configuredChats().filter(t => !opts.orcaSubmit || t.channel === 'feishu');
     const imUsable = targets.length > 0 && !this.deps.isMuted(opts.key);
     const webUsable = this.deps.hasWebClients();
     const localUsable = this.deps.hasLocalAnswerPath();
@@ -236,19 +262,24 @@ export class PermissionRouter {
     }
 
     const requestId = randomUUID();
-    const agy = opts.vendor === 'antigravity';
+    const agy = !opts.orcaSubmit && opts.vendor === 'antigravity';
     const preview = this.deps.renderCard({ toolName: opts.toolName, input: opts.input, ...(agy ? { reviewCwd: opts.cwd } : {}) });
     const { title, ask } = preview;
     // 身份与预览必须同时可靠。IM、看板和迟到的旧客户端共用这份待审记录。
-    const localReview = agy && (!grant || !!preview.incomplete);
+    const codexCommand = !opts.orcaSubmit && opts.vendor === 'codex' && opts.syncOnly === true && opts.toolName === 'Bash';
+    const localReview = (agy && !grant) || ((agy || codexCommand) && !!preview.incomplete);
     const body = localReview
       ? `Review locally: ${!grant ? 'session or tool details are incomplete' : 'preview is truncated or masked'}.${preview.body}`
       : preview.body;
     let windowTimer: NodeJS.Timeout | undefined;
     let sendTimer: NodeJS.Timeout | undefined;
-    const result = await new Promise<{ decision: Decision; message?: string; updatedInput?: unknown }>((resolve) => {
+    // 飞书发卡可能晚于本地作答。让迟到的消息也能读到同一个结算结果。
+    let settle: ((result: OrcaResult) => void) | undefined;
+    const settled = opts.orcaSubmit ? new Promise<OrcaResult>(resolve => { settle = resolve; }) : undefined;
+    let result = await new Promise<{ outcomeLabel?: string; decision: Decision; message?: string; updatedInput?: unknown }>((resolve) => {
       this.pending.set(requestId, {
-        resolve, localReview, grant: localReview ? undefined : grant, syncOnly: opts.syncOnly,
+        resolve, settled, orca: !!opts.orcaSubmit, orcaHandback: opts.orcaHandback, localReview, grant: localReview ? undefined : grant, syncOnly: opts.syncOnly,
+        nativeRequestId: opts.nativeRequestId, nativeItemId: opts.nativeItemId,
         key: opts.key,
         toolName: opts.toolName,
         ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
@@ -263,7 +294,7 @@ export class PermissionRouter {
           // Held-then-timed-out: 'deny' (opt-in) ends it so the turn can move on
           // and the continue card can redirect; 'defer' (default) falls back to
           // CC-native (local dialog / auto-deny), never auto-deciding.
-          resolve(this.deps.timeoutAction?.() === 'deny'
+          resolve(!opts.orcaSubmit && this.deps.timeoutAction?.() === 'deny'
             ? { decision: 'deny', message: TIMEOUT_DENY_MESSAGE }
             : { decision: 'defer' });
         }
@@ -319,8 +350,27 @@ export class PermissionRouter {
     // when the question is "did the terminal or the phone settle this one".
     const by = this.resolvedBy.get(requestId) ?? 'unknown';
     this.resolvedBy.delete(requestId);
+    // IM 点击只认领本地卡。Orca 按原生版本仲裁，确认前不能把飞书卡改成已批准。
+    let outcomeLabel: string | undefined;
+    if (opts.orcaSubmit) {
+      if (by === 'remote' && (result.decision === 'allow' || result.decision === 'deny' || result.decision === 'stop')) {
+        const state = await opts.orcaSubmit(result.decision, result.updatedInput).catch(() => 'unknown');
+        if (typeof state === 'object') {
+          result = localAnswer(state.localAnswers);
+          outcomeLabel = result.outcomeLabel;
+        } else if (state !== 'accepted') {
+          result = { decision: 'local' };
+          // 点击已先认领卡片。宿主先完成时，共用轮询已核对的回执，不重新提交。
+          outcomeLabel = state === 'stale' ? await opts.orcaHandback?.outcome ?? 'Closed in Orca'
+            : state === 'unknown' ? 'Not confirmed · Check Orca' : 'Answer in Orca';
+        } else delete result.message;
+      } else {
+        outcomeLabel = result.outcomeLabel ?? (result.decision === 'local' ? 'Closed in Orca' : 'Answer in Orca');
+      }
+    }
+    settle?.({ decision: result.decision, outcomeLabel, answer: ask ? extractAskAnswer(result.updatedInput) : null });
     this.deps.log?.('permission.resolved', { ...who, requestId, decision: result.decision, by });
-    this.deps.onResolved?.({ key: opts.key, cwd: opts.cwd, requestId, decision: result.decision, ...(result.message ? { message: result.message } : {}), ...(result.updatedInput !== undefined ? { updatedInput: result.updatedInput } : {}) });
+    this.deps.onResolved?.({ ...(outcomeLabel ? { outcomeLabel } : {}), key: opts.key, cwd: opts.cwd, requestId, decision: result.decision, ...(result.message ? { message: result.message } : {}), ...(result.updatedInput !== undefined ? { updatedInput: result.updatedInput } : {}) });
     // 仅标记身份明确、由用户本次批准的工具。策略、会话记忆和信任开关均保留原生检查。
     if (agy && !localReview && by === 'remote' && result.decision === 'allow') {
       return { ...result, explicitlyApproved: true };
@@ -335,6 +385,18 @@ export class PermissionRouter {
 
   requiresLocalReview(requestId: string): boolean {
     return this.pending.get(requestId)?.localReview === true;
+  }
+
+  isOrca(requestId: string): boolean {
+    return this.pending.get(requestId)?.orca === true;
+  }
+
+  orcaSettlement(requestId: string): Promise<OrcaResult> | undefined {
+    return this.pending.get(requestId)?.settled;
+  }
+
+  orcaHandback(requestId: string): Readonly<OrcaHandback> | undefined {
+    return this.pending.get(requestId)?.orcaHandback;
   }
 
   canGrant(requestId: string): boolean {
@@ -366,7 +428,7 @@ export class PermissionRouter {
   /** 只使用服务端待审记录，缺少可靠身份时只批准本次。 */
   answerAlways(requestId: string): boolean {
     const entry = this.pending.get(requestId);
-    if (!entry || !this.answer(requestId, true)) return false;
+    if (!entry || entry.orca || !this.answer(requestId, true)) return false;
     if (entry.grant) {
       const tools = this.grants.get(entry.key) ?? new Set<string>();
       tools.add(entry.grant);
@@ -420,11 +482,21 @@ export class PermissionRouter {
   answer(requestId: string, approved: boolean, message?: string, updatedInput?: unknown): boolean {
     if (typeof approved !== 'boolean') return false;
     const e = this.pending.get(requestId);
-    if (!e) return false;
+    // deny、引用回复和旧看板传入的 false 都不代表用户同意停止本轮。
+    if (!e || (!approved && e.orcaHandback?.stopOptionId)) return false;
     if (approved && e.localReview) return this.handBack(requestId);
     this.pending.delete(requestId);
     this.resolvedBy.set(requestId, 'remote');
     e.resolve({ decision: approved ? 'allow' : 'deny', ...(message ? { message } : {}), ...(updatedInput !== undefined ? { updatedInput } : {}) });
+    return true;
+  }
+
+  stopOrcaTurn(requestId: string): boolean {
+    const e = this.pending.get(requestId);
+    if (!e?.orca || !e.orcaHandback?.stopOptionId) return false;
+    this.pending.delete(requestId);
+    this.resolvedBy.set(requestId, 'remote');
+    e.resolve({ decision: 'stop' });
     return true;
   }
 
@@ -437,6 +509,7 @@ export class PermissionRouter {
     const e = this.pending.get(requestId);
     if (!e) return false;
     this.pending.delete(requestId);
+    if (e.orcaHandback) e.orcaHandback.active = true;
     this.resolvedBy.set(requestId, 'handed-back');
     e.resolve({ decision: 'handback' });
     return true;
@@ -449,17 +522,30 @@ export class PermissionRouter {
    *  matchAgent 三态:undefined = 任意 agent(prompt/stop 清场);null = 仅主
    *  会话的卡(回答者是主会话,不得误放子 agent 的同 tool 卡);字符串 = 仅该
    *  agent 的卡。Never auto-allows —— 释放只是 {} pass-through。 */
-  cancel(opts: { key: string; toolName?: string; sessionId?: string; matchAgent?: string | null; skipSync?: boolean }): number {
+  cancel(opts: NativeIds & { readOrcaAnswers?: () => Promise<Record<string, string> | undefined>; outcomeLabel?: string; key: string; toolName?: string; sessionId?: string; matchAgent?: string | null; keepOrcaItem?: string; settleOrcaCommands?: boolean; skipSync?: boolean }): number {
     let n = 0;
     for (const [rid, e] of [...this.pending]) {
       if (e.key !== opts.key) continue;
-      if (opts.skipSync && e.syncOnly) continue;
+      if (opts.nativeRequestId !== undefined && e.nativeRequestId !== opts.nativeRequestId) continue;
+      if (opts.nativeItemId !== undefined && e.nativeItemId !== opts.nativeItemId) continue;
+      if (opts.keepOrcaItem && e.orca && e.nativeItemId === opts.keepOrcaItem) continue;
+      if (opts.skipSync && (e.syncOnly || e.orca)) continue;
       if (opts.toolName !== undefined && e.toolName !== opts.toolName) continue;
       if (!fieldMatches(e.sessionId, opts.sessionId)) continue;
       if (opts.matchAgent !== undefined && e.agentId !== (opts.matchAgent ?? undefined)) continue;
       this.pending.delete(rid);
       this.resolvedBy.set(rid, 'local-terminal');
-      e.resolve({ decision: 'local' }); // onResolved fires from requestPermission's own path
+      // 先撤销远端操作权，再等本地答案的最终回执。只有原生题能回填选项。
+      if (opts.settleOrcaCommands && e.orcaHandback) {
+        // Stop 或离开待办列表都不能证明审批结果，只等待同一项的原生回执。
+        void e.orcaHandback.outcome.then(outcomeLabel => e.resolve({ decision: 'local', outcomeLabel }));
+      } else if (e.orca && e.toolName === 'AskUserQuestion' && opts.readOrcaAnswers) {
+        void opts.readOrcaAnswers().catch(() => undefined).then(answers => e.resolve(answers
+          ? localAnswer(answers)
+          : { decision: 'local' }));
+      } else {
+        e.resolve({ decision: 'local', ...(opts.outcomeLabel ? { outcomeLabel: opts.outcomeLabel } : {}) });
+      }
       n++;
     }
     return n;

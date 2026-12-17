@@ -10,7 +10,7 @@ import { FrameType, FrameDecoder, encodeAttach, parseDims } from './frame.js';
 const token = new URLSearchParams(location.search).get('token') ?? '';
 
 type Status = 'active' | 'waiting-approval' | 'waiting-input' | 'idle';
-interface AskInfo { question: string; header?: string; options: Array<{ label: string; description?: string }>; multiSelect: boolean }
+interface AskInfo { index: number; total: number; version?: number; question: string; header?: string; options: Array<{ label: string; description?: string }>; multiSelect: boolean }
 interface Pending { requestId: string; title: string; body: string; toolName?: string; local?: boolean; syncOnly?: boolean; localReview?: boolean; ask?: AskInfo; seenAt: number; answerKind?: 'approve' | 'answer' }
 interface SessionView {
   id: string; label: string; cwd: string;
@@ -36,7 +36,7 @@ type Frame =
 type Action =
   | { type: 'handback'; requestId: string }
   | { type: 'approve'; requestId: string; approved: boolean; alwaysAllowTool?: string }
-  | { type: 'ask'; requestId: string; picks: number[]; text?: string; skip?: boolean }
+  | { type: 'ask'; requestId: string; version?: number; picks: number[]; text?: string; skip?: boolean; back?: boolean }
   | { type: 'reply'; requestId: string; text: string }
   | { type: 'mute'; id: string; muted: boolean }
   | { type: 'inject'; id: string; text: string };
@@ -117,6 +117,7 @@ function fallbackCopy(t: string): void {
 const replyDrafts = new Map<string, string>();
 // Multi-select AskUserQuestion checkbox state, per requestId (#50) — purely
 // client-side until Submit; pruned in render() when the card resolves.
+const askKey = (pending: Pending) => `${pending.requestId}@${pending.ask?.version ?? 0}`;
 const askPicks = new Map<string, Set<number>>();
 
 /** markdown-ish approval body (fences + diff lines) with colors */
@@ -342,42 +343,43 @@ function card(s: SessionView): HTMLElement {
     // repaints this card. The title already reads "Question 2/3"; Back undoes
     // a misclick on an earlier one.
     const rid = s.pending.requestId, ask = s.pending.ask;
+    const key = askKey(s.pending);
     if (ask.multiSelect) {
-      const picks = askPicks.get(rid) ?? new Set<number>();
+      const picks = askPicks.get(key) ?? new Set<number>();
       ask.options.forEach((o, i) => {
         const b = document.createElement('button'); b.className = picks.has(i) ? 'btn ok' : 'btn';
         b.textContent = `${picks.has(i) ? '▣' : '▢'} ${o.label}`;
         if (o.description) b.title = o.description;
         b.onclick = () => {
-          const p = askPicks.get(rid) ?? new Set<number>();
+          const p = askPicks.get(key) ?? new Set<number>();
           if (p.has(i)) p.delete(i); else p.add(i);
-          askPicks.set(rid, p);
+          askPicks.set(key, p);
           render();
         };
         actions.append(b);
       });
       const sub = document.createElement('button'); sub.className = 'btn ok'; sub.textContent = `Submit (${picks.size})`;
-      sub.onclick = () => { if (picks.size) { send({ type: 'ask', requestId: rid, picks: [...picks].sort((a, b) => a - b) }); askPicks.delete(rid); } };
+      sub.onclick = () => { if (picks.size) { send({ type: 'ask', requestId: rid, version: ask.version, picks: [...picks].sort((a, b) => a - b) }); askPicks.delete(key); } };
       actions.append(sub);
     } else {
       ask.options.forEach((o, i) => {
         const b = document.createElement('button'); b.className = 'btn ok'; b.textContent = `${i + 1}. ${o.label}`;
         if (o.description) b.title = o.description;
-        b.onclick = () => send({ type: 'ask', requestId: rid, picks: [i] });
+        b.onclick = () => send({ type: 'ask', requestId: rid, version: ask.version, picks: [i] });
         actions.append(b);
       });
     }
     if (ask.index > 0) {
       const back = document.createElement('button'); back.className = 'btn'; back.textContent = '← Back';
       back.title = 'Re-answer the previous question';
-      back.onclick = () => { askPicks.delete(rid); send({ type: 'ask', requestId: rid, picks: [], back: true }); };
+      back.onclick = () => { askPicks.delete(key); send({ type: 'ask', requestId: rid, version: ask.version, picks: [], back: true }); };
       actions.append(back);
     }
     const skip = document.createElement('button'); skip.className = 'btn no'; skip.textContent = 'Skip';
     skip.title = ask.total > 1
       ? 'Leave all these questions to the terminal'
       : 'Leave the question to the terminal';
-    skip.onclick = () => send({ type: 'ask', requestId: rid, picks: [], skip: true });
+    skip.onclick = () => send({ type: 'ask', requestId: rid, version: ask.version, picks: [], skip: true });
     actions.append(skip);
   } else if (s.pending && !s.pending.local) {
     const rid = s.pending.requestId, tool = s.pending.toolName;
@@ -455,7 +457,7 @@ const RANK: Record<Status, number> = { 'waiting-approval': 0, 'waiting-input': 1
 function render(): void {
   const list = [...sessions.values()].sort((a, b) => RANK[a.status] - RANK[b.status] || b.lastActivityAt - a.lastActivityAt);
   // prune checkbox state for ask cards that are no longer pending
-  const liveAskRids = new Set(list.filter((s) => s.pending?.ask).map((s) => s.pending!.requestId));
+  const liveAskRids = new Set(list.filter((s) => s.pending?.ask).map((s) => askKey(s.pending!)));
   for (const rid of [...askPicks.keys()]) if (!liveAskRids.has(rid)) askPicks.delete(rid);
   empty.style.display = list.length ? 'none' : 'block';
   count.textContent = String(list.length);

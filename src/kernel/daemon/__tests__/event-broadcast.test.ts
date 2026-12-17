@@ -189,7 +189,8 @@ describe('daemon → /ws/events downstream broadcast', () => {
 
     // Answer question 1 from the dashboard — the batch must NOT resolve yet,
     // and BOTH surfaces must move to question 2.
-    ws.send(JSON.stringify({ type: 'ask', requestId: rid, picks: [0] }));
+    const first = { type: 'ask', requestId: rid, version: f.session.pending.ask.version, picks: [0] };
+    ws.send(JSON.stringify(first));
     const second = await waitFor(frames, (x) => x.type === 'session-upsert' && x.session.id === 's2' && x.session.pending?.ask?.index === 1);
     expect(second.session.pending.ask).toMatchObject({ question: 'Second?', index: 1, total: 2 });
     await until(() => {
@@ -199,9 +200,11 @@ describe('daemon → /ws/events downstream broadcast', () => {
     // of them (the badge froze at "Question 1/2" while the body moved on).
     const edited = edits.at(-1) as { title?: string; body: string; buttons?: Array<{ id: string }> };
     expect(edited.body).toContain('Second?');
-    expect(edited.buttons?.map((b) => b.id)).toContain(`askback:${rid}`);
+    expect(edited.buttons?.map((b) => b.id)).toContain(`askback:${rid}@1`);
 
-    ws.send(JSON.stringify({ type: 'ask', requestId: rid, picks: [1] }));
+    ws.send(JSON.stringify(first));
+    ws.send(JSON.stringify({ type: 'ask', requestId: rid, picks: [0] }));
+    ws.send(JSON.stringify({ type: 'ask', requestId: rid, version: second.session.pending.ask.version, picks: [1] }));
     const res = (await p) as { decision: string; updatedInput?: { answers?: Record<string, string> } };
     expect(res.decision).toBe('allow');
     expect(res.updatedInput?.answers).toEqual({ 'First?': 'A', 'Second?': 'Y' });
@@ -434,12 +437,12 @@ describe('daemon → /ws/events downstream broadcast', () => {
     expect(edits[0].title).toContain('Denied');
   });
 
-  it('restores the earlier synchronous request on the only dashboard after handback', async () => {
+  it.each([true, false])('restores the earlier dashboard request after handback (syncOnly=%s)', async syncOnly => {
     writeFileSync(join(tmp, 'config.json'), JSON.stringify({ web: { port: 0 }, codex: { companion: false } }));
     h = await bootstrapDaemon({ home: tmp });
     const { frames, ws } = await openEventsWs();
     const ask = (toolName: string) => request({ kind: 'hook.permission.request', cwd: '/repo', sessionId: 'sync',
-      vendor: 'codex', toolName, syncOnly: true, input: {} }, { socketPath: sock, timeoutMs: 6000 });
+      vendor: 'codex', toolName, syncOnly, input: {} }, { socketPath: sock, timeoutMs: 6000 });
     const a = ask('Bash');
     const first = await waitFor(frames, x => x.session?.pending?.toolName === 'Bash');
     const b = ask('Edit');

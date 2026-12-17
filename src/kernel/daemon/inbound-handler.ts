@@ -98,9 +98,12 @@ export class InboundHandler {
     if (!this.deps.senderGuard.allows(env.channel, env.userId)) return;
     if (!env.text && !env.attachments?.length) return;
 
+    // 原生审批只投递给飞书，其他渠道即使知道请求 ID 也不能代答。
+    if (env.channel !== 'feishu' && this.deps.permissionRouter.isOrca?.(env.text.split(/[:@]/, 2)[1])) return;
+
     // 旧卡或手写指令也不能把交还本地变成持久授权或打开全局信任。
     const grantAction = /^(?:pause|allowtool):(.+)$/.exec(env.text);
-    if (grantAction && this.deps.permissionRouter.requiresLocalReview(grantAction[1])) {
+    if (grantAction && (this.deps.permissionRouter.requiresLocalReview(grantAction[1]) || this.deps.permissionRouter.isOrca?.(grantAction[1]))) {
       this.deps.permissionRouter.handBack(grantAction[1]);
       await this.reply(env, { kind: 'text', text: 'Review locally. No tlive grant or trust setting was changed.' });
       return;
@@ -127,64 +130,54 @@ export class InboundHandler {
       return;
     }
 
+    if (env.text.startsWith('stopturn:')) {
+      if (env.channel === 'feishu' && !this.deps.permissionRouter.stopOrcaTurn(env.text.slice('stopturn:'.length))) {
+        await this.reply(env, { kind: 'text', text: STALE_CARD_NOTICE });
+      }
+      return;
+    }
+
     if (env.text.startsWith('handback:')) {
       // "Answer at the terminal instead" — release THIS held request so CC builds
       // its dialog in the terminal. Pass-through, never an approval.
       const requestId = env.text.slice('handback:'.length);
+      const orca = this.deps.permissionRouter.isOrca?.(requestId);
       if (this.deps.permissionRouter.handBack(requestId)) {
-        await this.reply(env, { kind: 'text', text: 'Handed back — the prompt is now waiting in the terminal.' });
+        await this.reply(env, { kind: 'text', text: orca ? 'Handed back to Orca.' : 'Handed back — the prompt is now waiting in the terminal.' });
       } else {
         await this.reply(env, { kind: 'text', text: STALE_CARD_NOTICE });
       }
       return;
     }
 
-    if (env.text.startsWith('ask:')) {
-      // ask:<requestId>:<optionIndex> — a picked single-select option. Strict
-      // digits-only match rejects '' and non-numeric input; `Number('')` is 0,
-      // which would otherwise silently pick option 0 (review Minor 2).
-      const [, rid, idxRaw] = env.text.split(':');
-      const idx = /^\d+$/.test(idxRaw) ? Number(idxRaw) : NaN;
-      await this.applyAskStep(env, rid, Number.isInteger(idx) ? this.deps.askFlow.pick(rid, idx) : { kind: 'noop' });
-      return;
-    }
-    if (env.text.startsWith('asktoggle:')) {
-      // asktoggle:<requestId>:<optionIndex> — a multi-select checkbox flip.
-      // Validation lives in the flow: a bad index returns noop without
-      // touching state or the card.
-      const [, rid, idxRaw] = env.text.split(':');
-      const idx = /^\d+$/.test(idxRaw) ? Number(idxRaw) : NaN;
-      await this.applyAskStep(env, rid, Number.isInteger(idx) ? this.deps.askFlow.toggle(rid, idx) : { kind: 'noop' });
-      return;
-    }
-    if (env.text.startsWith('asksubmit:')) {
-      // asksubmit:<requestId> — commit the current question's picks. Feishu's
-      // form submit rides its input-box text along as formText; ticks and text
-      // merge into one answer. Both empty = no-op (an empty answer is not an
-      // answer), enforced inside the flow.
-      const rid = env.text.slice('asksubmit:'.length);
-      await this.applyAskStep(env, rid, this.deps.askFlow.submit(rid, env.formText));
-      return;
-    }
-    if (env.text.startsWith('askback:')) {
-      // askback:<requestId> — step back one question in a multi-question
-      // batch, dropping that answer so it gets asked again. Rescues a misclick
-      // on a single-select question, which otherwise advances on one tap.
-      const rid = env.text.slice('askback:'.length);
-      await this.applyAskStep(env, rid, this.deps.askFlow.back(rid));
-      return;
-    }
-    if (env.text.startsWith('askskip:')) {
-      const rid = env.text.slice('askskip:'.length);
-      // 对称性 hardening(opus 终审):与 ask:/asktoggle:/asksubmit: 一致,先
-      // peek 校验(只读,不消费)context 还在才往下动。实际不可达(没有非
-      // ask 卡渲染 askskip 按钮,普通卡 rid 不进文本),但纵深防御——防止
-      // 未知/过期 rid 被当场 answer(rid, true) 放行。
-      // 告知不冲突这条 hardening:下面这条回复只是文案,并不调用 answer(),
-      // 所以"未知 rid 绝不能被当场放行"这条底线原样保留;只是不再对着一次
-      // 真实无效的点击装聋作哑。
-      if (!this.deps.askFlow.peek(rid)) {
+    // 先同步校验版本再操作，跨端切题、返回或重复回调都不能替当前题作答。
+    const ask = /^(ask|asktoggle|asksubmit|askinput|askback|askskip):/.exec(env.text);
+    if (ask) {
+      const action = ask[1];
+      const fields = /^([^:@]+)(?:@([0-9a-z]+))?(?::(\d+))?$/.exec(env.text.slice(ask[0].length));
+      if (!fields) return; // 畸形回调不得落入普通消息的续写或终端注入路径。
+      const [, rid, version, index] = fields;
+      const flow = this.deps.askFlow;
+      const state = flow.peek(rid);
+      if (!state) {
         await this.reply(env, { kind: 'text', text: STALE_CARD_NOTICE });
+        return;
+      }
+      if (version !== state.version?.toString(36)) return;
+      if (action === 'ask' || action === 'asktoggle') {
+        if (index === undefined) return;
+        const step = action === 'ask' ? flow.pick(rid, Number(index)) : flow.toggle(rid, Number(index));
+        await this.applyAskStep(env, rid, step);
+        return;
+      }
+      if (index !== undefined) return;
+      if (action === 'asksubmit' || action === 'askinput') {
+        if (action === 'askinput' && !env.formText) return;
+        await this.applyAskStep(env, rid, flow.submit(rid, env.formText));
+        return;
+      }
+      if (action === 'askback') {
+        await this.applyAskStep(env, rid, flow.back(rid));
         return;
       }
       // 整批作废,连同已答的前几问 —— Skip 绝不提交半份答案。
@@ -200,7 +193,7 @@ export class InboundHandler {
     const cb = parseCallback(env.text);
     if (cb) {
       if (!this.deps.permissionRouter.answer(cb.requestId, cb.approved)) {
-        await this.reply(env, { kind: 'text', text: STALE_CARD_NOTICE });
+        await this.explainUnavailableAction(env, cb.requestId);
       }
       return;
     }
@@ -226,19 +219,6 @@ export class InboundHandler {
     if (cmd) {
       await this.runCommand(env, cmd);
       return;
-    }
-
-    // Native input box submits (Feishu form): text = the routing id, typed
-    // content rides as formText. The remote twin of "Type something".
-    if (env.formText) {
-      const askIn = /^askinput:(.+)$/.exec(env.text);
-      if (askIn) {
-        const rid = askIn[1];
-        await this.applyAskStep(env, rid, this.deps.askFlow.submit(rid, env.formText));
-        return;
-      }
-      // (The continuation card has no on-card input box; continuing is done by
-      // quote-replying to the card — see routeReply below.)
     }
 
     // Reply-to routing: quoting a tlive message targets that message's session.
@@ -270,6 +250,13 @@ export class InboundHandler {
     });
   }
 
+  private async explainUnavailableAction(env: IncomingEnvelope, rid: string): Promise<void> {
+    const text = this.deps.permissionRouter.orcaHandback?.(rid)?.stopOptionId
+      ? 'This Codex request has no Deny action. Use Stop turn to interrupt the turn or Answer in Orca to decide locally.'
+      : STALE_CARD_NOTICE;
+    await this.reply(env, { kind: 'text', text });
+  }
+
   /** Quoted-message routing: live approval card > live continue answer > wrapped pty injection > guidance. */
   private async routeReply(env: IncomingEnvelope): Promise<void> {
     // 引用一张仍然活跃的审批卡 = 对那次审批的答复,而不是给会话发消息。
@@ -289,7 +276,7 @@ export class InboundHandler {
         return;
       }
       if (!this.deps.permissionRouter.answer(rid, false, env.text)) {
-        await this.reply(env, { kind: 'text', text: STALE_CARD_NOTICE });
+        await this.explainUnavailableAction(env, rid);
       }
       return;
     }

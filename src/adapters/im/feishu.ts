@@ -30,7 +30,7 @@ type CardMessage = Extract<OutgoingMessage, { kind: 'card' }>;
  *  Pause / ask 选项…)一律 default —— 满屏 primary 会淹没真正的主动作。 */
 function buttonType(id: string): 'primary' | 'danger' | 'default' {
   if (id.startsWith('approve:') || id.startsWith('asksubmit:')) return 'primary';
-  if (id.startsWith('deny:')) return 'danger';
+  if (id.startsWith('deny:') || id.startsWith('stopturn:')) return 'danger';
   return 'default';
 }
 
@@ -303,7 +303,9 @@ export class FeishuAdapter implements IMAdapter {
     const content = out.kind === 'card'
       ? JSON.stringify(buildCard(out))
       : JSON.stringify({ text: out.text });
-    await this.client.im.v1.message.patch({ path: { message_id: messageId }, data: { content } });
+    const result = await this.client.im.v1.message.patch({ path: { message_id: messageId }, data: { content } });
+    // HTTP 成功也可能返回业务错误，避免把正文或服务端原文带入异常。
+    if (result.code) throw Object.assign(new Error('feishu patch failed'), { code: result.code });
   }
 
   onInbound(handler: (env: IncomingEnvelope) => void): void {

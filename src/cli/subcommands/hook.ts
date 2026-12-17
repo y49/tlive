@@ -245,6 +245,9 @@ export async function runHook(argv: string[]): Promise<void> {
     // The agent process that spawned this hook — its liveness is the only
     // retirement path a hook session has that doesn't depend on a hook firing.
     const agentPid = agentPidFromEnv(process.env);
+    // 只用宿主给原生聊天注入的身份，不用目录、标题或最近活跃会话推断。
+    const orca = vendor !== 'claude' && process.env.ORCA_STRUCTURED_SESSION === '1'
+      ? { orcaSessionId: process.env.ORCA_AGENT_SESSION_ID ?? '' } : {};
 
     if (event === 'interrupt' || (agy && event === 'stop' && rawObj.terminationReason === 'USER_CANCELED')) {
       await request(
@@ -266,7 +269,7 @@ export async function runHook(argv: string[]): Promise<void> {
       const a = n as Extract<typeof n, { event: 'approval-request' }>;
       const r = await request(
         {
-          kind: 'hook.permission.request',
+          kind: 'hook.permission.request', ...orca,
           cwd: a.cwd,
           sessionId: a.sessionId,
           toolName: a.toolName,
@@ -344,11 +347,11 @@ export async function runHook(argv: string[]): Promise<void> {
         return;
       }
 
-      // Codex hooks Stop 走非阻塞完成通知(毫秒级退出,不阻塞 Orca / 终端)
+      // Codex 结束后异步题仍可等待回复，带上 Orca 身份以便最后一次核对。
       if (vendor === 'codex') {
         await request(
           {
-            kind: 'hook.continue.request',
+            kind: 'hook.continue.request', ...orca,
             cwd: att.cwd,
             sessionId: att.sessionId,
             context: att.message,
@@ -395,7 +398,7 @@ export async function runHook(argv: string[]): Promise<void> {
 
     // post-tool-use / user-prompt-submit / session-start / session-end → monitoring
     await request(
-      { kind: 'hook.event', event: n as MonitorEvent, ...(wrappedId ? { wrappedId } : {}), ...(agentPid ? { agentPid } : {}), ...vendorField },
+      { kind: 'hook.event', event: n as MonitorEvent, ...orca, ...(wrappedId ? { wrappedId } : {}), ...(agentPid ? { agentPid } : {}), ...vendorField },
       { timeoutMs: OBSERVE_IPC_TIMEOUT_MS },
     ).catch(() => {
       if (event === 'session-start') {

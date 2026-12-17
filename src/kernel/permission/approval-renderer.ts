@@ -20,9 +20,23 @@ export interface RenderRequest {
 
 /** Mask secret-looking substrings. Best-effort; conservative patterns only. */
 export function maskSecrets(s: string): string {
+  // Shell 先拼接续行再解释参数。只有发现敏感信息时才使用拼接后的预览。
+  const joined = s.replace(/\\\r?\n/g, '');
+  if (joined !== s) {
+    const masked = maskValues(joined);
+    if (masked !== joined) return masked;
+  }
+  return maskValues(s);
+}
+
+function maskValues(s: string): string {
   // 先处理完整 JSON 和 Bearer，再处理赋值，避免只遮掉 Authorization=Bearer 的前半段。
   // 用前瞻检查字段名，避免重复关键字或长连字符让正则反复回溯。
   return s
+    // 只检查 URL 的 authority，路径、查询中的 @ 不属于登录信息。
+    .replace(/(:\/\/)[^\s/?#]+@/g, '$1***@')
+    // 选项名完整匹配。值由不重叠的引号片段、转义字符和普通字符组成。
+    .replace(/(?<![\w-])(--?(?:password|passwd|passphrase|pass|token|(?:(?:api|private|access|secret)[_-]?)?key|(?:access|auth|refresh|api|bearer)[_-]?token|secret|client[_-]?secret|auth|user|proxy-user)["']?(?:\s*=\s*|\s+))(?:Bearer\s+)?(?:"(?:\\.|[^"\\])*(?:"|$)|'[^']*(?:'|$)|\\.|[^\s"'\\])+/gi, '$1***')
     .replace(/("(?=[\w-]*(?:token|key|secret|password|passwd|auth))[\w-]+"\s*:\s*")(?:\\.|[^"\\])+/gi, '$1***')
     .replace(/\b(Bearer\s+)[^\s"']+/gi, '$1***')
     .replace(/(?<![\w-])((?=[\w-]*(?:token|key|secret|password|passwd|auth))[\w-]+\s*=\s*)(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s&]+)/gi, '$1***')
@@ -89,6 +103,11 @@ export function renderApprovalCard(req: RenderRequest): { title: string; body: s
   };
   const card = (body: string) => ({ title, body, ...(incomplete ? { incomplete: true } : {}) });
   switch (toolName) {
+    case 'Orca': {
+      const detail = str(input, 'detail') ?? '';
+      const cwd = pathText(str(input, 'cwd') ?? '');
+      return card('\n\nWorkspace: `' + cwd + '`\n\n```text\n' + fenceSafe(mask(detail)) + '\n```' + riskFlag(detail));
+    }
     case 'MultiEdit':
     case 'Edit':
     case 'Write': {
@@ -123,7 +142,7 @@ export function renderApprovalCard(req: RenderRequest): { title: string; body: s
       // B 全留白:标题后空行(前导 \n) + 描述后空行 + 风险行空开。
       // 无 desc 时前导 \n\n(否则单 \n 被 fence 前 trim 吃掉,标题后无空行)。
       const cwd = req.reviewCwd === undefined ? '' : 'Working directory: `' + pathText(str(input, 'cwd') ?? req.reviewCwd) + '`\n\n';
-      const why = desc ? `\n*${inlineSafe(maskSecrets(desc))}*\n\n` : '\n\n';
+      const why = desc ? `\n*${inlineSafe(mask(desc))}*\n\n` : '\n\n';
       return card(`${why}${cwd}\`\`\`bash\n${fenceSafe(mask(cmd))}\n\`\`\`${riskFlag(cmd)}`);
     }
     case 'apply_patch': {

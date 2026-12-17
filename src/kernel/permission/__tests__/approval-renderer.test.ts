@@ -2,6 +2,35 @@ import { describe, it, expect } from 'vitest';
 import { renderApprovalCard, maskSecrets, summarizeToolCall } from '../approval-renderer';
 
 describe('maskSecrets', () => {
+  it('masks separated credentials and URL userinfo without hiding ordinary flags', () => {
+    for (const text of ['--Password "secret PRIVATE_SAMPLE"', "--api-key 'a PRIVATE_SAMPLE'", '--access-token PRIVATE_SAMPLE',
+      'https://user:PRIVATE_SAMPLE@example.invalid', 'https://PRIVATE_SAMPLE@example.invalid', '--client-secret PRIVATE_SAMPLE',
+      '--password = "a PRIVATE_SAMPLE"', '--secret-key PRIVATE_SAMPLE', '--key PRIVATE_SAMPLE',
+      '--passwd PRIVATE_SAMPLE', '--token a\\ PRIVATE_SAMPLE', '--user name:PRIVATE_SAMPLE']) {
+      expect(maskSecrets('run ' + text)).not.toContain('PRIVATE_SAMPLE');
+    }
+    const safe = 'curl -sS https://example.invalid/path/@test --keyring file --password-stdin --tokenizer foo';
+    expect(maskSecrets(safe)).toBe(safe);
+  });
+
+  it.each(['\n', '\r\n'])('masks shell continuations with %j without rewriting safe commands', newline => {
+    const join = '\\' + newline;
+    for (const text of [`--pass${join}word PRIVATE_SAMPLE`, `--password ${join}  PRIVATE_SAMPLE`,
+      `--password part${join}PRIVATE_SAMPLE`, `--password "part${join} PRIVATE_SAMPLE"`]) {
+      expect.soft(maskSecrets('run ' + text)).not.toContain('PRIVATE_SAMPLE');
+    }
+    const safe = `date ${join}  -u${newline}pwd`;
+    expect(maskSecrets(safe)).toBe(safe);
+    expect(renderApprovalCard({ toolName: 'Bash', input: { command: safe } }).body).toContain(safe);
+  });
+
+  it('masks the entire Bearer value of a separate authorization option', () => {
+    const command = 'task --auth Bearer PRIVATE_SAMPLE';
+    const card = renderApprovalCard({ toolName: 'Bash', input: { command } });
+    expect(card.body).not.toContain('PRIVATE_SAMPLE');
+    expect(card.incomplete).toBe(true);
+  });
+
   it('masks URL query token/key/password params', () => {
     expect(maskSecrets('curl https://x.com/a?token=abc123&z=1')).toContain('token=***');
     expect(maskSecrets('curl https://x.com/a?token=abc123&z=1')).toContain('z=1');

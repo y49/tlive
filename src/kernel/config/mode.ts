@@ -16,7 +16,7 @@ export const MODES: readonly ShimMode[] = ['off', 'notify', 'full', 'all'];
 export const MODE_DESC: Record<ShimMode, string> = {
   off: 'off — no monitoring or remote approvals. Antigravity PreToolUse returns ask.',
   notify: 'notify — watch and notify with native approvals. Codex and Antigravity hooks can send turn notifications to IM.',
-  full: 'full — remote main-session approvals. Claude Code shows its dialog in parallel. Codex and Antigravity hooks wait for the remote decision or handback to the terminal.',
+  full: 'full — remote main-session approvals. Claude Code shows its dialog in parallel. Codex and Antigravity hooks wait for the remote decision or handback by default. Orca native sync keeps the local prompt open.',
   all: 'all — sub-agent and headless-run approvals are held too. A held sub-agent has NO terminal dialog until the window ends, so use this when nobody is at the keyboard (`tlive mode full` to go back).',
 };
 

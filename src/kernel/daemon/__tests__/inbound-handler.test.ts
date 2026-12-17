@@ -263,8 +263,8 @@ describe('InboundHandler', () => {
       askFlow,
       permissionRouter: { answer: permAnswer, requestPermission: vi.fn() } as unknown as PermissionRouter,
     }));
-    await h.handle(envelope({ text: 'ask:req-9:0' }));   // answers First?, advances
-    await h.handle(envelope({ text: 'askskip:req-9' }));
+    await h.handle(envelope({ text: 'ask:req-9@0:0' }));   // answers First?, advances
+    await h.handle(envelope({ text: 'askskip:req-9@1' }));
     expect(permAnswer).toHaveBeenCalledTimes(1);
     expect(permAnswer).toHaveBeenCalledWith('req-9', true); // bare pass-through, no updatedInput
     expect(askFlow.peek('req-9')).toBeUndefined();
@@ -358,6 +358,24 @@ describe('InboundHandler', () => {
       { question: 'Third?', options: [{ label: 'P' }, { label: 'Q' }] },
     ] };
 
+    it('rejects versioned native callbacks outside Feishu', async () => {
+      const askFlow = askFlowWith({ r: THREE });
+      const h = new InboundHandler(baseDeps({
+        askFlow, permissionRouter: { isOrca: (rid: string) => rid === 'r' } as PermissionRouter,
+      }));
+      await h.handle(envelope({ text: 'ask:r@0:0' }));
+      expect(askFlow.peek('r')?.cursor).toBe(0);
+    });
+
+    it('never routes malformed ask callbacks as ordinary messages', async () => {
+      const takeLatestContinueId = vi.fn().mockReturnValue('continue');
+      const h = new InboundHandler(baseDeps({ takeLatestContinueId }));
+      for (const text of ['ask:r@0:', 'asktoggle:r@0:nan', 'asksubmit:r@:', 'askinput:r@0:1:2']) {
+        await h.handle(envelope({ text }));
+      }
+      expect(takeLatestContinueId).not.toHaveBeenCalled();
+    });
+
     it('walks the whole batch and answers ONCE, with every question answered', async () => {
       const permAnswer = vi.fn().mockReturnValue(true);
       const repaintAsk = vi.fn();
@@ -366,12 +384,12 @@ describe('InboundHandler', () => {
         askFlow, repaintAsk,
         permissionRouter: { answer: permAnswer, requestPermission: vi.fn() } as unknown as PermissionRouter,
       }));
-      await h.handle(envelope({ text: 'ask:r:0' }));         // First? -> A
+      await h.handle(envelope({ text: 'ask:r@0:0' }));         // First? -> A
       expect(permAnswer).not.toHaveBeenCalled();             // NOT answered yet
-      await h.handle(envelope({ text: 'asktoggle:r:1' }));
-      await h.handle(envelope({ text: 'asksubmit:r' }));     // Second? -> Y
+      await h.handle(envelope({ text: 'asktoggle:r@1:1' }));
+      await h.handle(envelope({ text: 'asksubmit:r@1' }));     // Second? -> Y
       expect(permAnswer).not.toHaveBeenCalled();
-      await h.handle(envelope({ text: 'ask:r:1' }));         // Third? -> Q
+      await h.handle(envelope({ text: 'ask:r@2:1' }));         // Third? -> Q
 
       expect(permAnswer).toHaveBeenCalledTimes(1);
       expect((permAnswer.mock.calls[0][3] as { answers: Record<string, string> }).answers)
@@ -386,13 +404,21 @@ describe('InboundHandler', () => {
         askFlow,
         permissionRouter: { answer: permAnswer, requestPermission: vi.fn() } as unknown as PermissionRouter,
       }));
-      await h.handle(envelope({ text: 'ask:r:0' }));         // First? -> A (a misclick)
-      await h.handle(envelope({ text: 'askback:r' }));
+      await h.handle(envelope({ text: 'ask:r@0:0' }));         // First? -> A (a misclick)
+      await h.handle(envelope({ text: 'askback:r@1' }));
       expect(askFlow.peek('r')!.cursor).toBe(0);
-      await h.handle(envelope({ text: 'ask:r:1' }));         // First? -> B instead
-      await h.handle(envelope({ text: 'asktoggle:r:0' }));
-      await h.handle(envelope({ text: 'asksubmit:r' }));
-      await h.handle(envelope({ text: 'ask:r:0' }));
+      for (const text of ['ask:r@0:0', 'ask:r:0', 'askinput:r@0', 'askskip:r@0']) {
+        await h.handle(envelope({ text, formText: 'stale' }));
+      }
+      expect(askFlow.peek('r')).toMatchObject({ cursor: 0, version: 2 });
+      await h.handle(envelope({ text: 'ask:r@2:1' }));         // First? -> B instead
+      for (const text of ['askback:r@1', 'asktoggle:r@1:1', 'asksubmit:r@1']) {
+        await h.handle(envelope({ text, formText: 'stale' }));
+      }
+      expect(askFlow.peek('r')).toMatchObject({ cursor: 1, version: 3, picks: [] });
+      await h.handle(envelope({ text: 'asktoggle:r@3:0' }));
+      await h.handle(envelope({ text: 'asksubmit:r@3' }));
+      await h.handle(envelope({ text: 'ask:r@4:0' }));
       expect((permAnswer.mock.calls[0][3] as { answers: Record<string, string> }).answers['First?']).toBe('B');
     });
 
@@ -400,7 +426,7 @@ describe('InboundHandler', () => {
       const repaintAsk = vi.fn();
       const msgs: Array<{ kind: string; text?: string }> = [];
       const h = new InboundHandler(baseDeps({ askFlow: askFlowWith({ 'r': THREE }), repaintAsk, imBy: () => makeAdapter(msgs) }));
-      await h.handle(envelope({ text: 'askback:r' }));
+      await h.handle(envelope({ text: 'askback:r@0' }));
       expect(repaintAsk).not.toHaveBeenCalled();
       expect(msgs).toHaveLength(0);
 

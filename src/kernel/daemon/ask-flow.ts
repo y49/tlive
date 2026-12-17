@@ -32,6 +32,7 @@ interface Entry {
   batch: AskBatch;
   input: unknown;
   cursor: number;
+  version: number;
   answers: Map<number, string[]>;
   picks: Set<number>;
 }
@@ -40,14 +41,14 @@ export class AskFlow {
   private byId = new Map<string, Entry>();
 
   begin(requestId: string, batch: AskBatch, input: unknown): void {
-    this.byId.set(requestId, { batch, input, cursor: 0, answers: new Map(), picks: new Set() });
+    this.byId.set(requestId, { batch, input, cursor: 0, version: 0, answers: new Map(), picks: new Set() });
   }
 
   /** 只读窥视 —— 渲染用。不存在 = 卡已 stale。 */
-  peek(requestId: string): { batch: AskBatch; cursor: number; picks: number[] } | undefined {
+  peek(requestId: string): { batch: AskBatch; cursor: number; version?: number; picks: number[] } | undefined {
     const e = this.byId.get(requestId);
     if (!e) return undefined;
-    return { batch: e.batch, cursor: e.cursor, picks: [...e.picks].sort((a, b) => a - b) };
+    return { batch: e.batch, cursor: e.cursor, version: e.batch.questions.length > 1 ? e.version : undefined, picks: [...e.picks].sort((a, b) => a - b) };
   }
 
   /** 多选勾选翻转。单选问题上的 toggle 是畸形点击,不动状态。 */
@@ -94,6 +95,7 @@ export class AskFlow {
     if (e.cursor === 0) return { kind: 'noop' };
     e.picks.clear();
     e.cursor -= 1;
+    e.version++; // 返回同一题时，上一轮渲染的按钮仍然过期。
     e.answers.delete(e.cursor);
     return { kind: 'render', cursor: e.cursor };
   }
@@ -109,6 +111,7 @@ export class AskFlow {
     e.answers.set(e.cursor, labels);
     e.picks.clear();
     e.cursor += 1;
+    e.version++;
     if (e.cursor < e.batch.questions.length) return { kind: 'render', cursor: e.cursor };
     this.byId.delete(requestId);
     return { kind: 'answered', updatedInput: buildAskUpdatedInput(e.input, e.batch, e.answers) };

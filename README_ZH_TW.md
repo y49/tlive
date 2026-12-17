@@ -248,8 +248,10 @@ tlive 刻意**不做**「手機從零 vibe coding」——官方遠端做得更�
 - **兜底是靜默**：沒設 chat、逾時、常駐程式沒起 → hook 輸出 `{}`，Claude 在
   本機終端機照常提示，就像 tlive 不存在。Claude Code 上本機對話框本來就
   全程活著（平行通道），所以「兜底」只是遠端卡安靜下來而已。
+- **Orca 原生聊天**可開啟[飛書雙端核准](docs/manual-hooks.md#orca-native-approvals)。Codex 和 Antigravity
+  的核准以首個有效答覆為準。Codex 非同步選擇題透過引用訊息作答，請只在一端提交，避免重複回覆。
 - **Codex 伴隨程式** 的遠端卡片和原生提示可同時作答。Codex 和 Antigravity 的
-  hook 會同步等待遠端核准。選擇卡片上的「Answer at the terminal instead」可交還本機。
+  hook 預設同步等待遠端核准。選擇卡片上的「Answer at the terminal instead」可交還本機。
   Antigravity 的核准資訊不完整時，標有「Review locally」的卡片僅能拒絕或交還本機。
   切換模式只影響新請求，既有卡片需單獨處理。
 

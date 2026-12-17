@@ -194,7 +194,10 @@ continueId 互相覆盖)。PermissionRouter/registry 现在显式带 key+cwd 两
 
 **Codex 与 Antigravity 接入**。默认 Codex 使用 app-server companion。
 [手动接入](docs/manual-hooks.md#codex-and-antigravity)时，Codex 需关闭 `codex.companion`、重启并在 `/hooks` 逐项信任。
-Codex PermissionRequest 和 Antigravity PreToolUse 同步等待，立即发卡，支持交还本地。
+Codex PermissionRequest 和 Antigravity PreToolUse 默认同步等待，立即发卡，支持交还本地。
+启用 [Orca 原生审批](docs/manual-hooks.md#orca-native-approvals) 后，结构化会话的 hook 立即返回。
+守护进程通过本地套接字读取原生请求，按版本提交审批，交还后只回读结果。
+Codex 异步题通过引用消息作答，按原题、选项和消息回执核实最终答案。
 单工具授权仅限当前 Agent 会话，`/trust off` 撤销授权。两者 Stop 仅通知，不支持回复续跑。
 Codex Interrupt 与 Antigravity 取消仅结束当前轮，Codex SessionEnd 才移除会话。
 

@@ -1,8 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { startCompanion, threadKey } from '../companion';
 import { summarizeToolCall } from '../../permission/approval-renderer';
+import { PermissionRouter } from '../../daemon/permission-router';
 
-function harness() {
+function harness(permissionRouter?: PermissionRouter, windowSec = 86_400) {
   const calls: any[] = [];
   let events: any; // captured CodexRpcEvents wiring via deps.connect
   const rpc = {
@@ -20,10 +21,10 @@ function harness() {
   const onResumePrompt = vi.fn();
   const comp = startCompanion({
     connect: async (e: any) => { events = e; return rpc as any; },
-    permissionRouter: router as any,
+    permissionRouter: permissionRouter ?? router as any,
     onMonitor,
     onResumePrompt,
-    windowSec: () => 86_400,
+    windowSec: () => windowSec,
   });
   return { rpc, router, onMonitor, onResumePrompt, comp, calls, getEvents: () => events, setEvents: (e: any) => { events = e; } };
 }
@@ -137,6 +138,77 @@ describe('companion', () => {
     comp.stop();
   });
 
+  function approvals() {
+    const ids: string[] = [];
+    const router = new PermissionRouter({
+      configuredChats: () => [], isMuted: () => false, hasWebClients: () => true,
+      hasLocalAnswerPath: () => false, sendToChat: vi.fn(), graceSec: () => 0,
+      policyDecide: () => ({ decision: 'ask' }), renderCard: () => ({ title: 't', body: 'b' }),
+      onPending: ({ requestId }) => ids.push(requestId),
+    });
+    const { comp, getEvents } = harness(router, 2);
+    function request(id: number | string, itemId: string, threadId = 't1', kind = 'commandExecution') {
+      const respond = vi.fn();
+      getEvents().onServerRequest(id, `item/${kind}/requestApproval`, { threadId, itemId, command: 'date' }, respond);
+      return respond;
+    }
+    return { comp, getEvents, router, ids, request };
+  }
+
+  it('resolves only the exact native request in its thread and keeps siblings answerable', async () => {
+    const { comp, getEvents, router, ids, request } = approvals();
+    await vi.advanceTimersByTimeAsync(0);
+    const local = request(0, 'a');
+    const other = request('0', 'b');
+    request(0, 'a', 't2');
+    expect(router.pendingCount()).toBe(3);
+    const resolve = (requestId: unknown) => getEvents().onNotify('serverRequest/resolved', { threadId: 't1', requestId });
+    resolve(0);
+    expect(router.pendingCount()).toBe(2);
+    for (const id of [0, undefined, null, 99]) resolve(id);
+    expect(router.answer(ids[0], true)).toBe(false);
+    expect(router.answer(ids[1], false)).toBe(true);
+    expect(router.isPending(ids[2])).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(local).not.toHaveBeenCalled();
+    expect(other).toHaveBeenCalledWith({ decision: 'decline' });
+    comp.stop();
+  });
+
+  it.each(['commandExecution', 'fileChange'])('retires only a matching %s item', async (type) => {
+    const { comp, getEvents, router, ids, request } = approvals();
+    await vi.advanceTimersByTimeAsync(0);
+    request(1, 'a', 't1', type);
+    request(2, 'b', 't1', type);
+    for (const id of [undefined, '', 'other', 'a']) {
+      getEvents().onNotify('item/completed', { threadId: 't1', item: { type, id } });
+      expect(router.isPending(ids[1])).toBe(true);
+    }
+    expect(router.isPending(ids[0])).toBe(false);
+    comp.stop();
+  });
+
+  it('ignores stale events after timeout, reconnect and stop', async () => {
+    const { comp, getEvents, router, request } = approvals();
+    await vi.advanceTimersByTimeAsync(0);
+    const old = getEvents();
+    request(1, 'a');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(router.pendingCount()).toBe(0);
+    request(2, 'b');
+    old.onNotify('serverRequest/resolved', { threadId: 't1', requestId: 1 });
+    expect(router.pendingCount()).toBe(1);
+    old.onClose();
+    expect(router.pendingCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(1000);
+    request(2, 'b');
+    old.onNotify('serverRequest/resolved', { threadId: 't1', requestId: 2 });
+    old.onClose();
+    expect(router.pendingCount()).toBe(1);
+    comp.stop();
+    expect(router.pendingCount()).toBe(0);
+  });
+
   it('item/completed(commandExecution) and turn/completed trigger cancel with threadKey', async () => {
     const { comp, router, getEvents } = harness();
     await vi.runOnlyPendingTimersAsync();
@@ -144,8 +216,8 @@ describe('companion', () => {
     await Promise.resolve();
     const events = getEvents();
 
-    events.onNotify('item/completed', { threadId: 't1', item: { type: 'commandExecution' } });
-    expect(router.cancel).toHaveBeenCalledWith({ key: 'codex:t1', toolName: 'Bash', sessionId: 't1' });
+    events.onNotify('item/completed', { threadId: 't1', item: { type: 'commandExecution', id: 'a' } });
+    expect(router.cancel).toHaveBeenCalledWith({ key: 'codex:t1', toolName: 'Bash', nativeItemId: 'a' });
 
     events.onNotify('turn/completed', { threadId: 't1' });
     expect(router.cancel).toHaveBeenCalledWith({ key: 'codex:t1' });
@@ -271,6 +343,18 @@ describe('companion', () => {
       await Promise.resolve();
       return { ...h, events: h.getEvents(), lastResume: () => h.onResumePrompt.mock.lastCall![0] as any };
     }
+
+    it('masks command credentials before displaying summaries and clipping errors', async () => {
+      const { events, onMonitor, onResumePrompt, comp } = await live();
+      const error = { message: 'https://user:PRIVATE_SAMPLE' + 'a'.repeat(200) + '@example.invalid' };
+      events.onNotify('item/completed', { threadId: 't1', item: { type: 'agentMessage', text: 'run --token PRIVATE_SAMPLE' } });
+      events.onNotify('turn/completed', { threadId: 't1' });
+      events.onNotify('turn/completed', { threadId: 't1', turn: { status: 'failed', error } });
+      events.onNotify('error', { threadId: 't1', error });
+      events.onNotify('turn/completed', { threadId: 't1', turn: { status: 'interrupted' } });
+      expect(JSON.stringify([onMonitor.mock.calls, onResumePrompt.mock.calls])).not.toContain('PRIVATE_SAMPLE');
+      comp.stop();
+    });
 
     it('turn/completed status=failed carries turn.error.message', async () => {
       const { events, onMonitor, comp } = await live();
@@ -444,7 +528,7 @@ describe('companion', () => {
     const { comp, router, getEvents } = harness();
     await vi.runOnlyPendingTimersAsync(); await Promise.resolve(); await Promise.resolve();
     getEvents().onNotify('serverRequest/resolved', { threadId: 't1', requestId: 7 });
-    expect(router.cancel).toHaveBeenCalledWith({ key: 'codex:t1' });
+    expect(router.cancel).toHaveBeenCalledWith({ key: 'codex:t1', nativeRequestId: 7 });
     comp.stop();
   });
 
@@ -486,6 +570,25 @@ describe('companion', () => {
       comp.stop();
     });
 
+    it('notify restores the previous masked prompt silently and clears the thread on disconnect', async () => {
+      const { comp, onNativePrompt, onNativePromptResolved, getEvents } = rig('notify');
+      await vi.runOnlyPendingTimersAsync();
+      const events = getEvents();
+      const show = (id: number, command: string) => events.onServerRequest(id,
+        'item/commandExecution/requestApproval', { threadId: 't1', itemId: String(id), command }, vi.fn());
+      show(1, 'date --token PRIVATE_SAMPLE');
+      show(2, 'pwd');
+      events.onNotify('serverRequest/resolved', { threadId: 't1', requestId: 2 });
+      expect(onNativePromptResolved).not.toHaveBeenCalled();
+      expect(onNativePrompt).toHaveBeenLastCalledWith(expect.objectContaining({ detail: 'date --token ***', restored: true }));
+      expect(JSON.stringify(onNativePrompt.mock.calls)).not.toContain('PRIVATE_SAMPLE');
+      show(3, 'whoami');
+      events.onNotify('item/completed', { threadId: 't1', item: { type: 'commandExecution', id: '1' } });
+      expect(onNativePrompt).toHaveBeenCalledTimes(4);
+      comp.stop();
+      expect(onNativePromptResolved).toHaveBeenCalledOnce();
+    });
+
     it('notify: points at the terminal without holding or answering', async () => {
       // Same rule the Claude Code path follows in this posture — the machine is
       // told a prompt is waiting, IM is not, and nothing is held. Codex can say
@@ -494,13 +597,15 @@ describe('companion', () => {
       const { comp, router, onNativePrompt, onNativePromptResolved, getEvents } = rig('notify');
       await vi.runOnlyPendingTimersAsync(); await Promise.resolve(); await Promise.resolve();
       const respond = vi.fn();
-      getEvents().onServerRequest(1, 'item/commandExecution/requestApproval', { threadId: 't1', command: 'rm -rf /', reason: 'because' }, respond);
+      getEvents().onServerRequest(1, 'item/commandExecution/requestApproval', { threadId: 't1', itemId: 'i', command: 'rm -rf /', reason: 'because' }, respond);
       await Promise.resolve(); await Promise.resolve();
       expect(router.requestPermission).not.toHaveBeenCalled();
       expect(respond).not.toHaveBeenCalled();
       expect(onNativePrompt).toHaveBeenCalledWith(expect.objectContaining({ key: 'codex:t1', detail: expect.stringContaining('rm -rf /') }));
       // …and it retires when the command runs, so the dashboard card cannot strand.
       getEvents().onNotify('item/completed', { threadId: 't1', item: { type: 'commandExecution' } });
+      expect(onNativePromptResolved).not.toHaveBeenCalled();
+      getEvents().onNotify('item/completed', { threadId: 't1', item: { type: 'commandExecution', id: 'i' } });
       expect(onNativePromptResolved).toHaveBeenCalledWith({ key: 'codex:t1' });
       comp.stop();
     });

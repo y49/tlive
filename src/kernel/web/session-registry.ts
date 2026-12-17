@@ -61,7 +61,7 @@ export interface PendingApproval {
      *  can carry several questions; the daemon owns the cursor and ships one
      *  question at a time, so the card renders a "2/3" badge and a Back
      *  button rather than pretending the batch is a single question. */
-    index: number; total: number;
+    index: number; total: number; version?: number;
   };
 }
 

@@ -139,6 +139,64 @@ Automatic decisions return `allow` for normal native checks. Handback returns
 `ask`. Restart the daemon after upgrading the hook so both use the same rules.
 User hook execution errors can fail open. Keep native protections enabled.
 
+### Orca native approvals
+
+In a local Orca structured chat, Codex and Antigravity can show the same
+request in Orca and Feishu. For approvals and blocking questions, Orca
+accepts the first valid response for that request revision. The other
+surface closes. If the response cannot be
+confirmed, check the original prompt in Orca before trying again.
+
+This optional integration uses Orca's local workspace RPC over a Unix
+socket. Use a trusted desktop and a private Feishu chat. Keep the hooks
+above, set `full` or `all`, and merge the following fields into the daemon's
+config. Preserve existing authorized senders. The allowlist applies to
+**all** IM commands. Use your Feishu open ID and the absolute profile
+directory from Orca's `ORCA_USER_DATA_PATH`. The daemon reads the local
+runtime metadata in place. Never copy the runtime token into config.
+
+```json
+{
+  "orca": { "profile": "/absolute/path/to/orca-profile" },
+  "codex": { "companion": false },
+  "allowedSenders": [{ "channel": "feishu", "userId": "ou_REPLACE_ME" }]
+}
+```
+
+Restart tlive and open a fresh Orca chat. Check one harmless request from
+each side. For example, deny a command in Orca and verify the Feishu card
+loses its buttons. Then answer another from Feishu and verify Orca closes
+the prompt.
+
+For Codex commands that offer **Allow** and **Stop** in Orca, Feishu offers
+**Allow once**, **Stop turn**, and **Answer in Orca**. Stopping interrupts
+the entire turn. The dashboard shows these requests as read-only. Handing
+a request back removes the Feishu buttons and leaves the decision open in
+Orca. The original card shows the final result once Orca confirms it.
+
+- In this mode the hook yields immediately. Only interactive requests Orca
+  exposes can be mirrored. Automatic decisions produce no approval card.
+- Supported cards offer one-time allow/deny or fixed question options.
+  Use Orca for free text, persistent grants, sensitive prompts, plans,
+  or incomplete previews. Native requests ignore tlive auto-allow rules.
+- Codex can also ask a question while continuing to work. tlive looks for
+  a single pending `request_user_input_async` call in the latest 24 journal
+  entries and checks that Orca still lists this chat as waiting. A batch
+  can have up to four questions with 2–16 distinct options each. Answering
+  sends the selected labels as a quoted user message to the same Codex
+  conversation, even after the turn ends. This can start a new turn.
+  A local reply or Skip retires the Feishu card on the next check. If
+  Orca has already accepted a local choice when a Feishu selection arrives,
+  tlive checks the original question and reply receipt before showing that
+  choice on the card. Use one surface at a time. Both replies can arrive because
+  Orca's message API has no per-question version check. tlive never retries
+  an uncertain send. Use Orca for overlapping calls and free-form answers.
+- If the profile is set but the socket, sender allowlist, or native protocol
+  is unavailable, use the local prompt. Handback and expiry leave it open.
+  The RPC is version-dependent. Windows named pipes are unsupported.
+- To restore synchronous hooks, remove `orca.profile`, restart tlive and
+  start new chats. Hooks outside Orca retain their normal behavior.
+
 ### Check delivery and roll back
 
 Start a new host session and complete a harmless turn. Check `tlive logs -f`,
@@ -147,7 +205,7 @@ grace period. Hook completion cards may include a masked excerpt. Masking
 cannot catch every secret. These cards do not support reply-to-continue.
 
 With `tlive mode full` or `all`, trigger a harmless action requiring approval.
-Both vendor hooks wait synchronously for a decision. Check that a card
+By default both hooks wait synchronously for a decision. Check that a card
 arrives immediately and choose **Answer at the terminal instead** to return
 control to the host. A per-tool grant applies only to this Agent session.
 `/trust off` revokes session tool grants and turns off global trust.

@@ -70,6 +70,11 @@ export function renderAskBody(batch: AskBatch, cursor: number): { title: string;
   };
 }
 
+/** 单题保留原协议。多题把版本附在批次 ID 后，按钮和飞书表单共用。 */
+export function askActionId(requestId: string, batch: AskBatch, version: number): string {
+  return batch.questions.length > 1 ? `${requestId}@${version.toString(36)}` : requestId;
+}
+
 /** 当前这一问的按钮。单选 = 编号直选;多选 = checkbox + Submit(N)。
  *  ▣/▢(U+25A3/U+25A2,Geometric Shapes)—— 几何字符,不带 emoji presentation,
  *  不会被 Telegram 渲染成彩色方块;项目 emoji 白名单仅剩 ⚠️,这两个不算违规。
@@ -80,16 +85,18 @@ export function askButtons(
   batch: AskBatch,
   cursor: number,
   picks: number[],
+  version = cursor,
 ): Array<{ id: string; label: string }> {
   const q = batch.questions[cursor];
+  const id = askActionId(requestId, batch, version);
   const opts = q.multiSelect
-    ? q.options.map((o, i) => ({ id: `asktoggle:${requestId}:${i}`, label: `${picks.includes(i) ? '▣' : '▢'} ${o.label}` }))
-    : q.options.map((o, i) => ({ id: `ask:${requestId}:${i}`, label: `${i + 1}. ${o.label}` }));
+    ? q.options.map((o, i) => ({ id: `asktoggle:${id}:${i}`, label: `${picks.includes(i) ? '▣' : '▢'} ${o.label}` }))
+    : q.options.map((o, i) => ({ id: `ask:${id}:${i}`, label: `${i + 1}. ${o.label}` }));
   return [
     ...opts,
-    ...(q.multiSelect ? [{ id: `asksubmit:${requestId}`, label: `Submit (${picks.length})` }] : []),
-    ...(cursor > 0 ? [{ id: `askback:${requestId}`, label: '← Back' }] : []),
-    { id: `askskip:${requestId}`, label: 'Skip' },
+    ...(q.multiSelect ? [{ id: `asksubmit:${id}`, label: `Submit (${picks.length})` }] : []),
+    ...(cursor > 0 ? [{ id: `askback:${id}`, label: '← Back' }] : []),
+    { id: `askskip:${id}`, label: 'Skip' },
   ];
 }
 
