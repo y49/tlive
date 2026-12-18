@@ -18,7 +18,7 @@ export const HOOK_EVENT_NAMES = [
 
 export type HookEventName = (typeof HOOK_EVENT_NAMES)[number];
 
-export type HookVendor = 'claude' | 'codex';
+export type HookVendor = 'claude' | 'codex' | 'antigravity';
 
 export type NormalizedHook =
   // agentId:子 agent 的 hook 带 agent_id(两家都有)——用于把"本地答掉"精确
@@ -131,24 +131,109 @@ interface RawHook {
   is_interrupt?: boolean;
   agent_type?: string;
   agent_id?: string;
+  // Antigravity hooks 使用 camelCase(protojson)字段
+  conversationId?: string;
+  workspacePaths?: string[];
+  transcriptPath?: string;
+  lastUserInput?: string;
+  invocationNum?: number;
+  terminationReason?: string;
+  toolCall?: { id?: string; name?: string; args?: Record<string, unknown> };
 }
 
-export function parseHookInput(event: HookEventName, raw: unknown): NormalizedHook {
+/** 将 Antigravity 的工具名和参数归一化为 tlive 审批卡渲染器与风险引擎可识别的通用形态。 */
+function normalizeAntigravityTool(toolCall?: { name?: string; args?: Record<string, unknown> }): { toolName: string; input: unknown } {
+  const rawName = typeof toolCall?.name === 'string' ? toolCall.name : '(unknown)';
+  const args = toolCall?.args && typeof toolCall.args === 'object' ? toolCall.args : {};
+  // 同一字段出现多个别名时不能猜宿主采用哪个值；保留原工具供人工审批。
+  const pick = (row: Record<string, unknown>, keys: string[]): string | undefined => {
+    const supplied = keys.filter(key => Object.hasOwn(row, key));
+    const value = supplied.length === 1 ? row[supplied[0]] : undefined;
+    return typeof value === 'string' ? value : undefined;
+  };
+  const pickStr = (...keys: string[]) => pick(args, keys);
+  const oldKeys = ['Target', 'TargetContent', 'old_string'];
+  const newKeys = ['Replacement', 'ReplacementContent', 'new_string'];
+  // 覆盖范围、行号等也影响实际变更，保留在审批预览中。
+  const optionKeys = ['StartLine', 'EndLine', 'AllowMultiple', 'ReplaceAll', 'Overwrite', 'OverwriteIfExists'];
+  const options = Object.fromEntries(optionKeys.filter(key => Object.hasOwn(args, key)).map(key => [key, args[key]]));
+  // 不丢弃未知执行参数后再把摘要当作完整操作。说明和等待时间不改变操作内容。
+  const known = (...keys: string[]) => Object.keys(args).every(key =>
+    ['toolSummary', 'Description', 'description', ...keys].includes(key));
+  const paths = ['Path', 'TargetFile', 'AbsolutePath', 'file_path', 'path'];
+  const commands = ['CommandLine', 'command', 'cmd'];
+  const contents = ['Content', 'CodeContent', 'content'];
+  const extra = Object.keys(options).length ? { options } : {};
+  if (rawName === 'run_command') {
+    const command = pickStr(...commands);
+    const description = pickStr('toolSummary', 'Description', 'description');
+    const dirs = ['Cwd', 'cwd', 'WorkingDirectory'];
+    const cwd = pick(args, dirs);
+    if (known(...commands, ...dirs, 'WaitMsBeforeAsync', 'SafeToAutoRun') && command?.trim()
+      && (cwd?.trim() || !dirs.some(k => Object.hasOwn(args, k)))) {
+      return { toolName: 'Bash', input: { command, ...(cwd ? { cwd } : {}), ...(description ? { description } : {}) } };
+    }
+  }
+  const filePath = pickStr(...paths);
+  if (filePath?.trim() && (rawName === 'write_file' || rawName === 'write_to_file')) {
+    const content = pickStr(...contents);
+    if (known(...paths, ...contents, ...optionKeys) && content !== undefined) return { toolName: 'Write', input: { file_path: filePath, content, ...extra } };
+  }
+  const chunks = rawName === 'edit_file' ? args.Edits : rawName === 'multi_replace_file_content' ? args.ReplacementChunks : undefined;
+  if (filePath?.trim() && Array.isArray(chunks) && chunks.length > 0
+    && known(...paths, ...optionKeys, rawName === 'edit_file' ? 'Edits' : 'ReplacementChunks')
+    && chunks.every(row => row && typeof row === 'object' && !Array.isArray(row)
+      && pick(row, oldKeys) !== undefined && pick(row, newKeys) !== undefined)) {
+    // 整段保留定位字段，不能用第一处替换代表整批操作。
+    return { toolName: 'MultiEdit', input: { file_path: filePath, edits: chunks, ...extra } };
+  }
+  if (filePath?.trim() && (rawName === 'edit_file' || rawName === 'replace_file_content') && known(...paths, ...oldKeys, ...newKeys, ...optionKeys)) {
+    const oldStr = pickStr(...oldKeys);
+    const newStr = pickStr(...newKeys);
+    if (oldStr !== undefined && newStr !== undefined) {
+      return { toolName: 'Edit', input: { file_path: filePath, old_string: oldStr, new_string: newStr, ...extra } };
+    }
+  }
+  if (rawName === 'call_mcp_tool') {
+    const srv = pickStr('ServerName');
+    const tool = pickStr('ToolName');
+    const input = Object.hasOwn(args, 'Arguments') ? args.Arguments : {};
+    if (srv && tool && known('ServerName', 'ToolName', 'Arguments') && input && typeof input === 'object' && !Array.isArray(input)) {
+      return { toolName: `mcp:${srv}/${tool}`, input };
+    }
+    return { toolName: rawName, input: args };
+  }
+  // 避免未知工具与内置工具同名时继承其审批权限。
+  return { toolName: `antigravity:${rawName}`, input: args };
+}
+
+export function parseHookInput(event: HookEventName, raw: unknown, vendor: HookVendor = 'claude'): NormalizedHook {
   const r = (raw ?? {}) as RawHook;
-  const cwd = r.cwd ?? process.cwd();
-  const sessionId = r.session_id ?? '';
+  const agy = vendor === 'antigravity';
+  const cwd = (r.cwd && r.cwd.trim()) || (agy && Array.isArray(r.workspacePaths) && typeof r.workspacePaths[0] === 'string' && r.workspacePaths[0]) || process.cwd();
+  const sessionId = (agy ? r.conversationId : undefined) ?? r.session_id ?? '';
   switch (event) {
-    case 'permission-request':
+    case 'permission-request': {
+      if (agy) {
+        const { toolName, input } = normalizeAntigravityTool(r.toolCall);
+        return { event: 'approval-request', cwd, sessionId, toolName, input };
+      }
       return { event: 'approval-request', cwd, sessionId, toolName: r.tool_name ?? '(unknown)', input: r.tool_input ?? {}, permissionMode: r.permission_mode, ...(r.agent_id ? { agentId: r.agent_id } : {}) };
+    }
     case 'permission-denied':
       return { event: 'permission-denied', cwd, sessionId, toolName: r.tool_name ?? '(unknown)' };
-    case 'post-tool-use':
+    case 'post-tool-use': {
+      if (agy) {
+        const { toolName } = normalizeAntigravityTool(r.toolCall);
+        return { event: 'activity', cwd, sessionId, toolName, result: r.error ? { error: r.error } : {} };
+      }
       return { event: 'activity', cwd, sessionId, toolName: r.tool_name ?? '(unknown)', result: r.tool_response ?? {}, ...(r.agent_id ? { agentId: r.agent_id } : {}) };
+    }
     case 'stop':
       // `stop_hook_active` is deliberately not read: a turn that a Stop hook
       // resumed finishes like any other and is reported like any other. Only a
       // human reply wakes the session again, so there is no loop to guard.
-      return { event: 'attention', cwd, sessionId, message: TURN_FINISHED_SENTINEL, ...(r.last_assistant_message ? { lastMessage: r.last_assistant_message } : {}) };
+      return { event: 'attention', cwd, sessionId, message: TURN_FINISHED_SENTINEL, ...(typeof r.last_assistant_message === 'string' && r.last_assistant_message ? { lastMessage: r.last_assistant_message } : {}) };
     case 'notification':
       // permission_prompt ("Claude needs your permission to use X") is TAGGED,
       // not dropped: whether it duplicates a live approval card is the daemon's
@@ -159,7 +244,7 @@ export function parseHookInput(event: HookEventName, raw: unknown): NormalizedHo
       const waiting = r.notification_type ? LOCAL_WAITING_TYPES[r.notification_type] : undefined;
       return { event: 'attention', cwd, sessionId, message: r.message ?? 'needs your attention', ...(waiting ? { localWaiting: waiting } : {}) };
     case 'user-prompt-submit':
-      return { event: 'prompt', cwd, sessionId, prompt: r.prompt ?? '' };
+      return { event: 'prompt', cwd, sessionId, prompt: (agy ? r.lastUserInput : undefined) ?? r.prompt ?? '' };
     case 'session-start':
       return { event: 'session-start', cwd, sessionId, ...(r.source ? { source: r.source } : {}) };
     case 'session-end':
@@ -247,6 +332,17 @@ export function permissionRequestDecisionOut(decision: 'allow' | 'deny' | 'defer
     };
   }
   return {};
+}
+
+/** Antigravity PreToolUse 输出契约(protojson 严格校验)。
+ *  - allow → 继续原生权限检查，仅本次明确批准的调用使用 auto_approve。
+ *  - deny  → 拒绝执行并附上原因
+ *  - defer → 必须返回 decision:"ask"(不能返回 {},因为 Antigravity 缺省即 allow),
+ *            将审批安全交回 Orca/Antigravity 原生权限弹窗(同时尊重 Always Allow 缓存)。 */
+export function antigravityPreToolUseDecisionOut(decision: 'allow' | 'deny' | 'defer', reason?: string, explicitlyApproved = false): object {
+  if (decision === 'allow') return { decision: explicitlyApproved ? 'auto_approve' : 'allow' };
+  if (decision === 'deny') return { decision: 'deny', reason: reason && reason.trim() ? reason : 'Denied via tlive' };
+  return { decision: 'ask' };
 }
 
 

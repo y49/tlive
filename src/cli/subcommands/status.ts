@@ -11,6 +11,7 @@ import { pluginHealth, defaultRunner } from '../../kernel/integrations/plugin-in
 
 export async function runStatus(_argv: string[]): Promise<void> {
   const home = process.env.TLIVE_HOME ?? join(homedir(), '.tlive');
+  const cfg = loadConfig(home);
   let daemonOk = false;
   try {
     const r = await request({ kind: 'daemon.status' }, { timeoutMs: 2000 });
@@ -20,9 +21,11 @@ export async function runStatus(_argv: string[]): Promise<void> {
       if (r.codex === 'running') {
         process.stdout.write('codex:    app-server companion running\n');
       } else if (r.codex === 'degraded') {
-        process.stdout.write('codex:    app-server companion degraded (no app-server answering; tlive keeps retrying — approvals local-only)\n');
+        process.stdout.write('codex:    app-server companion degraded (no app-server answering, retrying)\n');
+      } else if (cfg.codex?.companion === false) {
+        process.stdout.write('codex:    app-server companion off (disabled by configuration, check manual hooks separately)\n');
       } else {
-        process.stdout.write('codex:    app-server companion off (codex not on PATH, or win32 — approvals local-only; installing codex needs no tlive restart)\n');
+        process.stdout.write('codex:    app-server companion off (codex not on PATH or unsupported platform)\n');
       }
     }
   } catch { /* not running */ }
@@ -36,7 +39,6 @@ export async function runStatus(_argv: string[]): Promise<void> {
     if (line) process.stdout.write(`plugins:  ${line}\n`);
   }
 
-  const cfg = loadConfig(home);
   // Posture line — the single most useful diagnostic for "why didn't I get a card?".
   // Shows the EFFECTIVE mode (same notify-default the shim enforces via effectiveMode).
   process.stdout.write(`mode:     ${MODE_DESC[effectiveMode(cfg.mode)]}\n`);

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,6 +13,16 @@ describe('tlive mode <off|notify|full|all> — persists the posture to config.js
     runMode(['full']);
     const cfg = JSON.parse(readFileSync(join(home, 'config.json'), 'utf-8'));
     expect(cfg.mode).toBe('full');
+  });
+
+  it.each(['notify', 'off'])('explains handback when switching to %s', (mode) => {
+    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    try {
+      runMode([mode]);
+      expect(stdout.mock.calls.flat().join('')).toContain('Answer at the terminal instead');
+    } finally {
+      stdout.mockRestore();
+    }
   });
 
   it('sets the all rung', () => {

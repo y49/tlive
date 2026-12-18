@@ -105,8 +105,11 @@ describe('askButtons', () => {
 
   it('offers Back only past the first question — a misclick on question 2 is recoverable', () => {
     const batch = parseAskBatch(THREE)!;
-    expect(askButtons('r1', batch, 0, []).map((b) => b.id)).not.toContain('askback:r1');
-    expect(askButtons('r1', batch, 2, []).map((b) => b.id)).toContain('askback:r1');
+    expect(askButtons('r1', batch, 0, []).map((b) => b.id)).not.toContain('askback:r1@0');
+    expect(askButtons('r1', batch, 2, []).map((b) => b.id)).toContain('askback:r1@2');
+    for (const button of askButtons('a'.repeat(36), batch, 1, [], Number.MAX_SAFE_INTEGER)) {
+      expect(Buffer.byteLength(button.id)).toBeLessThanOrEqual(64);
+    }
   });
 
   it('uses geometric checkbox glyphs, never an emoji-presentation character — project emoji allowlist is ⚠️ only', () => {

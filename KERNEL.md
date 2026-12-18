@@ -157,8 +157,7 @@ agent does next.
   挪到 PermissionRequest,`PreToolUse` 开始拒收 `ask`/裸 `allow` 且对非法
   输出 **fail-open**(output_parser.rs 有测试名就叫
   `unsupported_permission_decision_fails_open`)。凡 vendor hook 语义,版本
-  升级时必须回源码复核,不能假设两家或两版同构 —— 这条教训是 Codex hooks
-  被彻底退役、换成 companion 架构(下方)的直接背景之一。
+  升级时必须回源码复核。当前 Codex hook 只通过 PermissionRequest 接管审批。
 - PreToolUse gating(`permissionDecisionOut` / `pre-tool-use` 事件)已整体
   删除(no-compat);shim 收到未知事件一律优雅输出 `{}`。
 
@@ -193,11 +192,16 @@ CC hook-only 把 cwd 当唯一 id 用(同目录两会话共享一条 registry �
 continueId 互相覆盖)。PermissionRouter/registry 现在显式带 key+cwd 两字段,
 由类型系统强制分离——重新合并会编译失败,不只是测试变红。
 
-**Codex 集成:app-server companion,不是 hook**(`src/kernel/codex/`)。
-Codex 的 hooks/trust 整套已退役(no-compat,2026-07-14)——`tlive hook
---codex <event>` 现在是纯短路:立即输出 `{}` 并在 stderr 打一行 `codex
-hooks are retired; tlive integrates via app-server`,不再触碰任何决策逻辑。
-真正的集成路径:
+**Codex 与 Antigravity 接入**。默认 Codex 使用 app-server companion。
+[手动接入](docs/manual-hooks.md#codex-and-antigravity)时，Codex 需关闭 `codex.companion`、重启并在 `/hooks` 逐项信任。
+Codex PermissionRequest 和 Antigravity PreToolUse 默认同步等待，立即发卡，支持交还本地。
+启用 [Orca 原生审批](docs/manual-hooks.md#orca-native-approvals) 后，结构化会话的 hook 立即返回。
+守护进程通过本地套接字读取原生请求，按版本提交审批，交还后只回读结果。
+Codex 异步题通过引用消息作答，按原题、选项和消息回执核实最终答案。
+单工具授权仅限当前 Agent 会话，`/trust off` 撤销授权。两者 Stop 仅通知，不支持回复续跑。
+Codex Interrupt 与 Antigravity 取消仅结束当前轮，Codex SessionEnd 才移除会话。
+
+**默认 companion 路径**（`src/kernel/codex/`）。
 
 - **spawn custody**(`spawn.ts`):一个**永不放弃的健康循环**,只问一个问题
   ——「control socket 上有没有 app-server 在监听」。有就什么都不做,没有就
@@ -299,7 +303,7 @@ hooks are retired; tlive integrates via app-server`,不再触碰任何决策逻�
   审批不是永久丢失:下一个发现轮询(5s)订阅成功后会补送,卡照发。
   rollout 在**首条用户消息**时物化,而审批只可能发生在首条消息之后的 turn
   里 ⟹ 实际盲区上界 ≈ 一个轮询周期。
-- **三个状态都不是终点(win32 除外)**:`off` = codex 不在 PATH 上(**稳定且正确**
+- **启用 companion 时的状态**。`off` = codex 不在 PATH 上(**稳定且正确**
   的状态,不是故障 —— 大多数用户永远不会装 Codex,把它叫 degraded 等于告诉他们
   出问题了);`degraded` = codex 在但 socket 上没人应答;`running` = 有人应答。
   三者都在同一个循环里,所以**装上 codex 不需要重启 tlive**。win32 是唯一
@@ -307,10 +311,7 @@ hooks are retired; tlive integrates via app-server`,不再触碰任何决策逻�
   companion **只在第一次 `running` 时启动**:它的全部工作就是握一条 RPC 连接,
   在没有 app-server 时启动它 = 每 30 秒记一条失败的无尽重连,而 custody 不再
   因为缺 codex 而早退之后,那会落到每一台没装 Codex 的机器上。
-- **降级语义**:companion 连不上(未装 Codex、socket 上没人应答、
-  win32 尚未接好)时,`tlive status` 报告 `codex: app-server companion
-  unreachable — approvals local-only`,Codex 照常走自己的本地审批流——
-  无 IM/web 卡,不崩,只是少了远程通道。
+- **降级语义**。companion 未连接时，`tlive status` 区分重试中、不可用和配置关闭。手动 hook 的投递需另行检查。
 
 **装机层**:`tlive setup` / `--hooks-only` 不手改 `~/.claude/settings.json`
 / `~/.codex/hooks.json`,而是调用各家自己的插件管理器(`claude plugin
@@ -318,10 +319,7 @@ marketplace add` + `claude plugin install tlive@tlive`;`codex plugin
 marketplace add` + `codex plugin add tlive@tlive`,见
 `src/kernel/integrations/plugin-install.ts`)。Claude 插件
 (`plugins/claude/plugins/tlive/`)打包 hooks.json + skill;Codex 插件
-(`plugins/codex/plugins/tlive/`)只打包 skill——没有 hooks 目录,没有信任
-步骤。老 vendor 无插件 CLI 时退回 `docs/manual-hooks.md` 里的手动配置。
-旧版本直写在磁盘上留下的条目由插件首次安装成功时剥离
-(`src/kernel/integrations/hooks-cleanup.ts`),防止双发。
+(`plugins/codex/plugins/tlive/`)只打包 skill。手动 hook 由用户合并与移除，安装插件不会代为信任。
 
 ### 4. IPC 协议
 
@@ -331,6 +329,7 @@ File: `src/kernel/ipc/protocol.ts`
 
 - 审批:`hook.permission.request` → `hook.permission.result`(`allow|deny|defer`);
   `hook.permission.answer`
+- 取消当前轮：`hook.cancel`，保留会话。
 - 续跑:`hook.continue.request` → `hook.continue.result`;
 - 监看:`hook.event`(载荷 = `MonitorEvent`)、`hook.notify`
 - wrapped 会话:`session.register` / `session.unregister` / `session.list`
@@ -389,6 +388,7 @@ tlive run <cmd>(前台拥有 pty)── per-session socket ──▶ PtyBridge
 - daemon 常驻你的开发机:IPC server + IM adapters + web server + SessionRegistry。
 - 审批:hook → `PermissionRouter`(PolicyEngine 先决;卡片发 IM + web)→ 任一端
   回答;超时 defer 回落本地。**安全默认:绝不 auto-deny;无人应答 = 本地提示。**
+- 取消当前轮：`hook.cancel`，保留会话。
 - 续跑:Stop hook → `ContinueBroker` → IM 回复 / web reply → 注回 hook。
 - 注入:IM 引用回复 / 附件 / web 上传 → daemon 以无尺寸客户端连 per-session
   socket → bracketed paste 写入 pty。

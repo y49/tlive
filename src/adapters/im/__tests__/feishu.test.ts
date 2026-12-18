@@ -3,9 +3,10 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 // capturedHandlers is populated by the EventDispatcher mock's register() call.
 const capturedHandlers: Record<string, (data: unknown) => Promise<unknown>> = {};
 const close = vi.fn();
+const patch = vi.fn();
 
 vi.mock('@larksuiteoapi/node-sdk', () => ({
-  Client: class { im = { v1: { message: { create: vi.fn(async () => ({ data: { message_id: 'fmid-1' } })), patch: vi.fn() } } }; },
+  Client: class { im = { v1: { message: { create: vi.fn(async () => ({ data: { message_id: 'fmid-1' } })), patch } } }; },
   WSClient: class {
     start = vi.fn(); close = close;
   },
@@ -23,6 +24,14 @@ describe('FeishuAdapter', () => {
     // Clear captured handlers before each test so tests don't bleed into each other.
     for (const k of Object.keys(capturedHandlers)) delete capturedHandlers[k];
     close.mockClear();
+  });
+
+  it('rejects a resolved patch with a nonzero API code without exposing its message', async () => {
+    const a = new FeishuAdapter({ appId: 'A', appSecret: 'S' });
+    await a.start();
+    patch.mockResolvedValueOnce({ code: 99991400, msg: 'PRIVATE_SAMPLE' });
+    await expect(a.edit('id', { kind: 'card', body: 'done' })).rejects.toMatchObject({ code: 99991400, message: 'feishu patch failed' });
+    await a.stop();
   });
 
   it('start + stop', async () => {

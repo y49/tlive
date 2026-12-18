@@ -710,7 +710,7 @@ describe('PermissionRouter diagnostics', () => {
     await vi.waitFor(() => {
       const fail = log.find((l) => l.event === 'permission.card.undelivered');
       expect(fail).toBeDefined();
-      expect(String(fail!.fields.error)).toContain('BUTTON_DATA_INVALID');
+      expect(fail!.fields.error).toBe('send-failed');
       expect(fail!.fields.channel).toBe('telegram');
     });
     const rid = log.find((l) => l.fields.reason === 'held')!.fields.requestId as string;
@@ -724,4 +724,94 @@ describe('PermissionRouter diagnostics', () => {
     await r.requestPermission({ key: '/w', cwd: '/w', toolName: 'Bash', input: { command: 'echo SUPER_SECRET' }, agentId: 'a' });
     expect(JSON.stringify(log)).not.toContain('SUPER_SECRET');
   });
+});
+
+describe('同步审批和会话授权', () => {
+  const req = { key: '/w', cwd: '/w', vendor: 'codex' as const, sessionId: 's', toolName: 'Bash', input: {}, syncOnly: true };
+
+  it('授权只匹配原会话、来源、代理、工具及注册键，可按键清除', async () => {
+    const deps = base({ holdSubagents: () => true });
+    const r = new PermissionRouter(deps);
+    const p = r.requestPermission(req);
+    const id = deps.sendToChat.mock.calls[0][1].requestId;
+    expect(r.answerAlways(id)).toBe(true);
+    expect(r.answerAlways(id)).toBe(false);
+    expect(await p).toEqual({ decision: 'allow' });
+    for (const diff of [{ key: '/x' }, { vendor: 'antigravity' as const }, { sessionId: 's2' }, { agentId: 'a' }, { toolName: 'Write' }]) {
+      const other = r.requestPermission({ ...req, ...diff });
+      expect(r.pendingCount()).toBe(1);
+      r.settleAllPending();
+      await other;
+    }
+    r.clearGrants('/x');
+    const allowed = r.requestPermission(req);
+    expect(r.pendingCount()).toBe(0);
+    expect(await allowed).toEqual({ decision: 'allow' });
+    r.clearGrants(req.key);
+    const again = r.requestPermission(req);
+    expect(r.pendingCount()).toBe(1);
+    r.settleAllPending();
+    await again;
+  });
+
+  it.each([undefined, '', '  '])('缺少有效会话 ID %s 时只能单次批准', async (sessionId) => {
+    const deps = base();
+    const r = new PermissionRouter(deps);
+    const p = r.requestPermission({ ...req, sessionId });
+    expect(r.answerAlways(deps.sendToChat.mock.calls[0][1].requestId)).toBe(true);
+    expect(await p).toEqual({ decision: 'allow' });
+    const next = r.requestPermission({ ...req, sessionId });
+    expect(r.pendingCount()).toBe(1);
+    r.settleAllPending();
+    await next;
+  });
+
+  it('同名工具活动只撤销并行审批，整轮结束仍清除同步审批', async () => {
+    const r = new PermissionRouter(base());
+    const sync = r.requestPermission(req);
+    const parallel = r.requestPermission({ ...req, syncOnly: false });
+    expect(r.cancel({ key: req.key, toolName: req.toolName, skipSync: true })).toBe(1);
+    expect(await parallel).toEqual({ decision: 'local' });
+    expect(r.cancel({ key: req.key })).toBe(1);
+    expect(await sync).toEqual({ decision: 'local' });
+  });
+
+  it.each(['failed', 'hung', 'success', 'web', 'local', 'mute'])('同步多路投递 %s', async (scenario) => {
+    vi.useFakeTimers();
+    try {
+      const log = vi.fn();
+      const sendToChat = vi.fn().mockRejectedValueOnce(new Error('SECRET'));
+      if (scenario === 'hung') sendToChat.mockReturnValue(new Promise(() => {}));
+      else if (scenario === 'success') sendToChat.mockResolvedValue(undefined);
+      else sendToChat.mockRejectedValue(new Error('SECRET'));
+      const r = new PermissionRouter(base({
+        log, sendToChat, graceSec: () => 60, timeoutAction: () => 'deny',
+        configuredChats: () => [...chats(), { channel: 'feishu', chatId: '2' }],
+        hasWebClients: () => scenario === 'web', hasLocalAnswerPath: () => scenario === 'local',
+        isMuted: () => scenario === 'mute',
+      }));
+      const p = r.requestPermission({ ...req, graceSec: scenario === 'success' ? 60 : 0 });
+      expect(sendToChat).toHaveBeenCalledTimes(scenario === 'mute' ? 0 : 2);
+      await vi.advanceTimersByTimeAsync(scenario === 'failed' ? 1 : 11000);
+      expect(JSON.stringify(log.mock.calls)).not.toContain('SECRET');
+      expect(r.pendingCount()).toBe(['success', 'web', 'local'].includes(scenario) ? 1 : 0);
+      r.settleAllPending();
+      expect(await p).toEqual({ decision: 'defer' });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+});
+
+it.each(['call_mcp_tool', 'antigravity:(unknown)', 'mcp:a/b/c', 'mcp: /tool'])('does not retain ambiguous tool grants for %s', async (toolName) => {
+  const deps = base();
+  const r = new PermissionRouter(deps);
+  const req = { key: 'k', cwd: '/repo', vendor: 'antigravity' as const, sessionId: 's', toolName, input: {} };
+  const first = r.requestPermission(req);
+  expect(r.answerAlways(deps.sendToChat.mock.calls[0][1].requestId)).toBe(true);
+  expect(await first).toEqual({ decision: 'handback' });
+  const second = r.requestPermission(req);
+  const count = r.pendingCount();
+  r.settleAllPending();
+  await second;
+  expect(count).toBe(1);
 });

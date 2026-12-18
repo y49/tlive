@@ -5,7 +5,7 @@ import { AskFlow } from '../ask-flow.js';
 import { parseAskBatch } from '../../permission/ask-renderer.js';
 import { createEditQueue } from '../edit-queue.js';
 import type { IncomingEnvelope, IMAdapter, OutgoingMessage } from '../../contracts/im-adapter.js';
-import type { PermissionRouter } from '../permission-router.js';
+import { PermissionRouter } from '../permission-router.js';
 import type { ContinueBroker } from '../../permission/continue-broker.js';
 import { STALE_CARD_NOTICE } from '../bootstrap.js';
 
@@ -30,7 +30,7 @@ const baseDeps = (over: Partial<InboundHandlerDeps> = {}): InboundHandlerDeps =>
   return {
     senderGuard: new SenderGuard([]),
     imBy: () => undefined,
-    permissionRouter: { answer: vi.fn(), requestPermission: vi.fn() } as unknown as PermissionRouter,
+    permissionRouter: { answer: vi.fn(), requestPermission: vi.fn(), heldSyncCount: () => 0 } as unknown as PermissionRouter,
     continueBroker: { answer: vi.fn().mockReturnValue(false), request: vi.fn(), onRequest: vi.fn() } as unknown as ContinueBroker,
     takeLatestContinueId: () => null,
     setMuted: vi.fn(),
@@ -39,7 +39,6 @@ const baseDeps = (over: Partial<InboundHandlerDeps> = {}): InboundHandlerDeps =>
     getMode: () => 'full',
     setMode: vi.fn(),
     heldSubagentCount: () => 0,
-    addAllowTool: vi.fn(),
     resolveReply: () => undefined,
     sessionInfo: () => undefined,
     listSessions: () => [],
@@ -264,8 +263,8 @@ describe('InboundHandler', () => {
       askFlow,
       permissionRouter: { answer: permAnswer, requestPermission: vi.fn() } as unknown as PermissionRouter,
     }));
-    await h.handle(envelope({ text: 'ask:req-9:0' }));   // answers First?, advances
-    await h.handle(envelope({ text: 'askskip:req-9' }));
+    await h.handle(envelope({ text: 'ask:req-9@0:0' }));   // answers First?, advances
+    await h.handle(envelope({ text: 'askskip:req-9@1' }));
     expect(permAnswer).toHaveBeenCalledTimes(1);
     expect(permAnswer).toHaveBeenCalledWith('req-9', true); // bare pass-through, no updatedInput
     expect(askFlow.peek('req-9')).toBeUndefined();
@@ -359,6 +358,24 @@ describe('InboundHandler', () => {
       { question: 'Third?', options: [{ label: 'P' }, { label: 'Q' }] },
     ] };
 
+    it('rejects versioned native callbacks outside Feishu', async () => {
+      const askFlow = askFlowWith({ r: THREE });
+      const h = new InboundHandler(baseDeps({
+        askFlow, permissionRouter: { isOrca: (rid: string) => rid === 'r' } as PermissionRouter,
+      }));
+      await h.handle(envelope({ text: 'ask:r@0:0' }));
+      expect(askFlow.peek('r')?.cursor).toBe(0);
+    });
+
+    it('never routes malformed ask callbacks as ordinary messages', async () => {
+      const takeLatestContinueId = vi.fn().mockReturnValue('continue');
+      const h = new InboundHandler(baseDeps({ takeLatestContinueId }));
+      for (const text of ['ask:r@0:', 'asktoggle:r@0:nan', 'asksubmit:r@:', 'askinput:r@0:1:2']) {
+        await h.handle(envelope({ text }));
+      }
+      expect(takeLatestContinueId).not.toHaveBeenCalled();
+    });
+
     it('walks the whole batch and answers ONCE, with every question answered', async () => {
       const permAnswer = vi.fn().mockReturnValue(true);
       const repaintAsk = vi.fn();
@@ -367,12 +384,12 @@ describe('InboundHandler', () => {
         askFlow, repaintAsk,
         permissionRouter: { answer: permAnswer, requestPermission: vi.fn() } as unknown as PermissionRouter,
       }));
-      await h.handle(envelope({ text: 'ask:r:0' }));         // First? -> A
+      await h.handle(envelope({ text: 'ask:r@0:0' }));         // First? -> A
       expect(permAnswer).not.toHaveBeenCalled();             // NOT answered yet
-      await h.handle(envelope({ text: 'asktoggle:r:1' }));
-      await h.handle(envelope({ text: 'asksubmit:r' }));     // Second? -> Y
+      await h.handle(envelope({ text: 'asktoggle:r@1:1' }));
+      await h.handle(envelope({ text: 'asksubmit:r@1' }));     // Second? -> Y
       expect(permAnswer).not.toHaveBeenCalled();
-      await h.handle(envelope({ text: 'ask:r:1' }));         // Third? -> Q
+      await h.handle(envelope({ text: 'ask:r@2:1' }));         // Third? -> Q
 
       expect(permAnswer).toHaveBeenCalledTimes(1);
       expect((permAnswer.mock.calls[0][3] as { answers: Record<string, string> }).answers)
@@ -387,13 +404,21 @@ describe('InboundHandler', () => {
         askFlow,
         permissionRouter: { answer: permAnswer, requestPermission: vi.fn() } as unknown as PermissionRouter,
       }));
-      await h.handle(envelope({ text: 'ask:r:0' }));         // First? -> A (a misclick)
-      await h.handle(envelope({ text: 'askback:r' }));
+      await h.handle(envelope({ text: 'ask:r@0:0' }));         // First? -> A (a misclick)
+      await h.handle(envelope({ text: 'askback:r@1' }));
       expect(askFlow.peek('r')!.cursor).toBe(0);
-      await h.handle(envelope({ text: 'ask:r:1' }));         // First? -> B instead
-      await h.handle(envelope({ text: 'asktoggle:r:0' }));
-      await h.handle(envelope({ text: 'asksubmit:r' }));
-      await h.handle(envelope({ text: 'ask:r:0' }));
+      for (const text of ['ask:r@0:0', 'ask:r:0', 'askinput:r@0', 'askskip:r@0']) {
+        await h.handle(envelope({ text, formText: 'stale' }));
+      }
+      expect(askFlow.peek('r')).toMatchObject({ cursor: 0, version: 2 });
+      await h.handle(envelope({ text: 'ask:r@2:1' }));         // First? -> B instead
+      for (const text of ['askback:r@1', 'asktoggle:r@1:1', 'asksubmit:r@1']) {
+        await h.handle(envelope({ text, formText: 'stale' }));
+      }
+      expect(askFlow.peek('r')).toMatchObject({ cursor: 1, version: 3, picks: [] });
+      await h.handle(envelope({ text: 'asktoggle:r@3:0' }));
+      await h.handle(envelope({ text: 'asksubmit:r@3' }));
+      await h.handle(envelope({ text: 'ask:r@4:0' }));
       expect((permAnswer.mock.calls[0][3] as { answers: Record<string, string> }).answers['First?']).toBe('B');
     });
 
@@ -401,7 +426,7 @@ describe('InboundHandler', () => {
       const repaintAsk = vi.fn();
       const msgs: Array<{ kind: string; text?: string }> = [];
       const h = new InboundHandler(baseDeps({ askFlow: askFlowWith({ 'r': THREE }), repaintAsk, imBy: () => makeAdapter(msgs) }));
-      await h.handle(envelope({ text: 'askback:r' }));
+      await h.handle(envelope({ text: 'askback:r@0' }));
       expect(repaintAsk).not.toHaveBeenCalled();
       expect(msgs).toHaveLength(0);
 
@@ -428,7 +453,7 @@ describe('InboundHandler', () => {
     const h = new InboundHandler(baseDeps({
       imBy: () => makeAdapter([]),
       setTrust,
-      permissionRouter: { answer: permAnswer, requestPermission: vi.fn() } as unknown as PermissionRouter,
+      permissionRouter: { answer: permAnswer, requiresLocalReview: () => false, requestPermission: vi.fn() } as unknown as PermissionRouter,
     }));
     await h.handle(envelope({ text: 'pause:REQ123' }));
     expect(setTrust).toHaveBeenCalledWith(true);
@@ -507,43 +532,39 @@ describe('reply-to routing & injection', () => {
   // The payload is requestId-only: Telegram caps callback_data at 64 bytes and
   // rejects the whole card if a button is over, which `:<toolName>` was for every
   // name longer than 17 characters. The name is resolved from the pending request.
-  it('allowtool:<rid> grants the tool named by the pending request and approves it', async () => {
-    const addAllowTool = vi.fn();
-    const permAnswer = vi.fn().mockReturnValue(true); // hit — a live pending
+  it('按真实待审记录授权，过期卡不能开启信任，模式降级说明交还方式', async () => {
     const msgs: Array<{ kind: string; text?: string }> = [];
-    const h = new InboundHandler(baseDeps({
-      imBy: () => makeAdapter(msgs),
-      addAllowTool,
-      permissionRouter: {
-        answer: permAnswer,
-        requestPermission: vi.fn(),
-        toolNameFor: (rid: string) => (rid === 'rid-1' ? 'mcp__codegraph__codegraph_status' : undefined),
-      } as never,
-    }));
-    await h.handle(envelope({ text: 'allowtool:rid-1' }));
-    expect(addAllowTool).toHaveBeenCalledWith('mcp__codegraph__codegraph_status');
-    expect(permAnswer).toHaveBeenCalledWith('rid-1', true);
-  });
-
-  it('allowtool: for a request that is already gone grants nothing and says the card is stale', async () => {
-    const addAllowTool = vi.fn();
-    const permAnswer = vi.fn().mockReturnValue(false);
-    const msgs: Array<{ kind: string; text?: string }> = [];
-    const h = new InboundHandler(baseDeps({
-      imBy: () => makeAdapter(msgs),
-      addAllowTool,
-      permissionRouter: {
-        answer: permAnswer,
-        requestPermission: vi.fn(),
-        toolNameFor: () => undefined,
-      } as never,
-    }));
-    await h.handle(envelope({ text: 'allowtool:rid-gone' }));
-    // Nothing to grant: without the payload suffix there is no way to know which
-    // tool a dead card meant, and guessing would hand out a standing allow.
-    expect(addAllowTool).not.toHaveBeenCalled();
-    expect(permAnswer).not.toHaveBeenCalled();
-    expect(msgs.some((m) => (m.text ?? '').length > 0)).toBe(true);
+    const setTrust = vi.fn();
+    const sendToChat = vi.fn().mockResolvedValue(undefined);
+    const permissionRouter = new PermissionRouter({
+      configuredChats: () => [{ channel: 'telegram', chatId: 'c1' }],
+      sendToChat, isMuted: () => false, hasWebClients: () => false, hasLocalAnswerPath: () => false,
+      graceSec: () => 0, policyDecide: () => ({ decision: 'ask' }), renderCard: () => ({ title: 't', body: '' }),
+    });
+    const h = new InboundHandler(baseDeps({ imBy: () => makeAdapter(msgs), permissionRouter, setTrust }));
+    const req = { key: '/w', cwd: '/w', sessionId: 's', toolName: 'Bash', input: {}, syncOnly: true };
+    await h.handle(envelope({ text: 'pause:expired' }));
+    expect(setTrust).not.toHaveBeenCalled();
+    const p = permissionRouter.requestPermission(req);
+    const id = sendToChat.mock.calls[0][1].requestId;
+    await h.handle(envelope({ text: '/mode notify' }));
+    expect(msgs.at(-1)?.text).toMatch(/1 .*synchronous.*terminal/i);
+    await h.handle(envelope({ text: 'allowtool:' + id }));
+    expect(await p).toEqual({ decision: 'allow' });
+    expect(msgs.at(-1)?.text).toContain('this session');
+    for (const action of ['allowtool:', 'pause:']) {
+      await h.handle(envelope({ text: action + id }));
+      expect(msgs.at(-1)?.text).toBe(STALE_CARD_NOTICE);
+    }
+    expect(setTrust).not.toHaveBeenCalled();
+    const next = permissionRouter.requestPermission(req);
+    expect(permissionRouter.pendingCount()).toBe(0);
+    expect(await next).toEqual({ decision: 'allow' });
+    permissionRouter.clearGrants();
+    const revoked = permissionRouter.requestPermission(req);
+    expect(permissionRouter.pendingCount()).toBe(1);
+    permissionRouter.settleAllPending();
+    await revoked;
   });
 });
 

@@ -4,26 +4,26 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { CLI_SUBCOMMANDS, type Subcommand } from '../kernel/contracts/cli-surface.js';
 
-const HELP = `tlive — vendor-neutral hook approval + web terminal for Claude Code / Codex
+const HELP = `tlive — vendor-neutral hook approval + web terminal for Claude Code / Codex / Antigravity
 
 Usage: tlive <subcommand> [args]   |   tlive --version
 
-  setup              configure IM + install Claude/Codex hooks
-                     (--hooks-only reinstalls hooks only; add --claude / --codex to pick vendors)
+  setup              configure IM + install Claude/Codex plugins
+                     (--hooks-only reinstalls plugins only; add --claude / --codex to pick vendors)
   start | stop       daemon lifecycle (IPC + IM + web; auto-starts with new agent
                      sessions — set daemon.autoStart:false to disable)
   status             health, configured destinations, paths
   logs [-f]          tail the daemon log
   run <cmd> [args]   wrap a process: local terminal + web terminal
   url                print the web dashboard URL + a QR code (for scanning)
-  hook [--codex] <event>  hook shim (invoked by Claude/Codex hooks; --codex = Codex decision wire)
-  mode off|notify|full|all  posture: off = do nothing; notify (default) = watch
+  hook [--codex|--antigravity] <event>  manual vendor hooks (see docs/manual-hooks.md)
+  mode off|notify|full|all  posture: off = no remote handling; notify (default) = watch
                      + notify only, never gate approvals; full = remote
                      approval for the main session; all = also holds
                      sub-agent approvals (no terminal dialog until the window
                      ends — see README)
   mute on|off        mute / unmute IM notifications — on = quiet (same as IM /mute)
-  trust on|off       pause approvals (auto-allow ALL) / resume (IM /trust)
+  trust on|off       pause approvals (auto-allow ALL) / revoke trust and session tool grants
   safe on|off        auto-allow routine ops, still ask for dangerous (IM /safe)
 `;
 

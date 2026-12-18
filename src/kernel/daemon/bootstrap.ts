@@ -1,16 +1,17 @@
 // src/kernel/daemon/bootstrap.ts
-import { join, dirname } from 'node:path';
+import { join, dirname, basename } from 'node:path';
 import { mkdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { startIpcServer, type IpcServer } from '../ipc/server.js';
 import { daemonSocketPath } from '../ipc/client.js';
 import { PermissionRouter, type PermChat } from './permission-router.js';
 import { decide as policyDecide, type PolicyState } from '../permission/policy-engine.js';
-import { renderApprovalCard, summarizeToolCall } from '../permission/approval-renderer.js';
-import { parseAskBatch, renderAskBody, askButtons, extractAskAnswer, type AskBatch } from '../permission/ask-renderer.js';
+import { maskSecrets, renderApprovalCard, summarizeToolCall } from '../permission/approval-renderer.js';
+import { parseAskBatch, renderAskBody, askActionId, askButtons, extractAskAnswer, type AskBatch } from '../permission/ask-renderer.js';
 import { AskFlow } from './ask-flow.js';
 import type { AskContext } from './permission-router.js';
-import { createEditQueue } from './edit-queue.js';
+import { orcaApprovals } from '../orca/approvals.js';
+import { createEditQueue, editSettledCard } from './edit-queue.js';
 import { createDesktopNotifier } from './desktop-notify.js';
 import { LocalPrompts } from './local-prompts.js';
 import { ContinueBroker } from '../permission/continue-broker.js';
@@ -27,7 +28,7 @@ import { ensureCodexAppServer, codexAppServerSockPath } from '../codex/spawn.js'
 import { connectCodexRpc, type CodexRpc, type CodexRpcEvents } from '../codex/rpc.js';
 import { startCompanion, failureText, resumeFailureText, type Companion, type TurnOutcome } from '../codex/companion.js';
 import { excerptForCard } from './excerpt.js';
-import { TURN_FINISHED_SENTINEL, effectiveMode, type ShimMode } from '../hook/normalizer.js';
+import { TURN_FINISHED_SENTINEL, effectiveMode, type ShimMode, type HookVendor } from '../hook/normalizer.js';
 import { writeMode } from '../config/mode.js';
 import { wasNotifyExplained, markNotifyExplained } from '../config/state.js';
 import { renderWaiting, type WaitingEvent, type Lang } from './waiting-notice.js';
@@ -142,10 +143,7 @@ export function makeCodexResumeHandler(deps: {
         deps.events.broadcast({ type: 'session-upsert', session: deps.sessions.upsert({ key, cwd: key, status: 'idle' }) });
         return;
       }
-      if (!(await deps.gracePassed(key))) {
-        deps.events.broadcast({ type: 'session-upsert', session: deps.sessions.upsert({ key, cwd: key, status: 'active' }) });
-        return;
-      }
+      if (!(await deps.gracePassed(key))) return;
       // Above the fast-null return on purpose, same as the Claude Code path:
       // "nobody can answer" is true of IM and the dashboard and false of the
       // desktop, which answers nothing — it points.
@@ -196,8 +194,12 @@ export function clampPermissionTimeout(timeoutSec: number | undefined): number {
  *  用 cwd 当 key 会让同目录的两个会话共享一条记录 —— 后者的 continueId
  *  会覆盖前者,前者的续跑卡就此失联(真 bug)。
  *  cwd 仍作为 registry 的字段传入,label = basename(cwd) 因此仍是项目名。 */
-export const resolveKey = (sessionId: string, cwd: string, wrappedId?: string): string =>
-  wrappedId ?? (sessionId || cwd);
+export function resolveKey(sessionId: string, cwd: string, wrappedId?: string, vendor?: HookVendor): string {
+  if (wrappedId) return wrappedId;
+  // 宿主间的 ID 不保证唯一。没有会话 ID 时也按来源隔离，避免同目录互相取消。
+  if (!vendor || vendor === 'claude') return sessionId || cwd;
+  return `hook:${vendor}:${sessionId ? 'id:' + sessionId : 'cwd:' + cwd}`;
+}
 
 /** OS locale → notification language (see waiting-notice.ts's `Lang` doc for
  *  why this is the one place the project ships non-English strings). POSIX precedence:
@@ -227,6 +229,24 @@ export function buildContinueCardBody(lastMessage: string): string {
   // Quote-reply is the continue path (the on-card input box was removed) — the
   // hint spells it out because quote-reply is not obvious, esp. on Feishu.
   return `\n${quote}*Reply to this message to continue.*`;
+}
+
+/** 非阻塞纯通知卡 body(用于 Codex / Antigravity hooks 的 fireAndForget Stop):
+ *  展示最后一句摘录,不附带误导性的"Reply to this message to continue."提示。 */
+export function buildNotifyOnlyCardBody(lastMessage: string, turnEnded = false): string {
+  // 先脱敏再截取首尾，否则凭据的前缀可能已被丢弃。
+  const ex = excerptForCard(maskSecrets(lastMessage));
+  if (!ex) return turnEnded ? '\nTurn ended.' : '\nTurn completed.';
+  const quote = ex.split('\n').map((l) => `>! ${l}`).join('\n');
+  return `\n${quote}`;
+}
+
+/** 为非 Claude vendor 生成带来源前缀的会话标签,便于在飞书中一眼区分来源。 */
+export function vendorLabel(cwd: string, vendor?: HookVendor): string | undefined {
+  if (!vendor || vendor === 'claude') return undefined;
+  const prefix = vendor === 'codex' ? '[Codex]' : '[Antigravity]';
+  const base = basename(cwd) || cwd;
+  return `${prefix} ${base}`;
 }
 
 /** One structured line per diagnostic event, on the daemon's stdout (captured to
@@ -273,7 +293,6 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
   let muted = false;
   const policyState: PolicyState = {
     trustUntilRevoked: false,
-    allowTools: new Set<string>(),
     // Absent = off. Anything auto-allowed here removes a dialog CC was about to
     // show (PermissionRequest fires only on the ask path), so opting in is the
     // user's call — see policy-engine's READ_ONLY_TOOLS note.
@@ -388,7 +407,7 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
     // cleanup on here — the sessionId is still passed to
     // `localPrompts.clear()` itself, which uses it as its own (permissive) match.
     localPrompts.clear({ key, ...(sessionId ? { sessionId } : {}) });
-    if (sessions.get(key)?.pending?.local) sessions.upsert({ key, cwd, pending: null });
+    if (sessions.get(key)?.pending?.requestId === `local:${key}`) sessions.upsert({ key, cwd, pending: null });
   };
 
   // Same lifetime as the ask flow's *pending* window, but never consumed by an
@@ -410,12 +429,12 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
 
   /** The dashboard's view of one question. `index`/`total` drive the "2/3"
    *  progress badge; a single-question batch renders exactly as before. */
-  const askView = (batch: AskBatch, cursor: number): NonNullable<SessionView['pending']>['ask'] => {
+  const askView = (batch: AskBatch, cursor: number, version = 0): NonNullable<SessionView['pending']>['ask'] => {
     const q = batch.questions[cursor];
     return {
       question: q.question, ...(q.header ? { header: q.header } : {}),
       options: q.options, multiSelect: q.multiSelect,
-      index: cursor, total: batch.questions.length,
+      index: cursor, total: batch.questions.length, ...(batch.questions.length > 1 ? { version } : {}),
     };
   };
 
@@ -439,13 +458,14 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
   const repaintAsk = (requestId: string): void => {
     const state = askFlow.peek(requestId);
     if (!state) return;
-    const { batch, cursor, picks } = state;
+    const { batch, cursor, picks, version = 0 } = state;
     const q = batch.questions[cursor];
     const { title, body } = renderAskBody(batch, cursor);
-    const buttons = askButtons(requestId, batch, cursor, picks);
+    const buttons = askButtons(requestId, batch, cursor, picks, version);
+    const actionId = askActionId(requestId, batch, version);
     const inputAction = q.multiSelect
-      ? { id: `asksubmit:${requestId}`, placeholder: 'Type something (optional — sent with your ticks)', submitLabel: 'Submit' }
-      : { id: `askinput:${requestId}`, placeholder: 'Type your own answer', submitLabel: 'Send' };
+      ? { id: `asksubmit:${actionId}`, placeholder: 'Type something (optional — sent with your ticks)', submitLabel: 'Submit' }
+      : { id: `askinput:${actionId}`, placeholder: 'Type your own answer', submitLabel: 'Send' };
     const askPayload = { question: q.question, ...(q.header ? { header: q.header } : {}), options: q.options, multiSelect: q.multiSelect };
     for (const card of sentCards.get(requestId) ?? []) {
       // Write the new contents BACK onto the stored card. Editing with the
@@ -456,15 +476,17 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
       card.body = body;
       const adapter = (opts.imAdapters ?? []).find((a) => a.channel === card.channel);
       if (!adapter) continue;
-      void editQueue.enqueue(requestId, () => adapter.edit(card.messageId, { kind: 'card', title: card.title, body: card.body, buttons, ask: askPayload, inputAction }));
+      void editQueue.enqueue(requestId, () => adapter.edit(card.messageId, { kind: 'card', title: card.title, body: card.body, buttons, ask: askPayload, inputAction: permissionRouter.isOrca(requestId) ? undefined : inputAction }));
     }
     const owner = askOwner.get(requestId);
     if (!owner) return;
-    const view = sessions.get(owner.key);
-    if (view?.pending?.requestId !== requestId) return;
+    const cached = pendingViews.get(requestId);
+    if (!cached) return;
+    cached.pending = { ...cached.pending, title, body, ask: askView(batch, cursor, version) };
+    if (sessions.get(owner.key)?.pending?.requestId !== requestId) return;
     events.broadcast({ type: 'session-upsert', session: sessions.upsert({
       key: owner.key, cwd: owner.cwd, status: 'waiting-approval',
-      pending: { ...view.pending, title, body, ask: askView(batch, cursor) },
+      pending: cached.pending,
     }) });
   };
 
@@ -482,17 +504,31 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
     return label ? `${label} · ` : '';
   };
 
+  // 两种宿主均可能没有 PID 或结束事件。只为它们启用空闲回收。
+  const vendorHooks = new Set<string>();
+  const ensureVendorLabel = (key: string, cwd: string, vendor?: HookVendor): void => {
+    const label = vendorLabel(cwd, vendor);
+    if (!label) return;
+    const cur = sessions.get(key);
+    if (cur?.kind === 'wrapped') return;
+    vendorHooks.add(key);
+    if (cur?.label !== label) {
+      sessions.upsert({ key, cwd, label });
+    }
+  };
+
   const sendToChat = async (
     target: PermChat,
-    msg: { title?: string; body?: string; text?: string; requestId?: string; toolName?: string; cwd?: string; ask?: AskContext; agentId?: string; buttons?: Array<{ id: string; label: string }>; onSent?: (s: { channel: string; messageId: string }) => void },
+    msg: { title?: string; body?: string; text?: string; requestId?: string; toolName?: string; cwd?: string; ask?: AskContext; agentId?: string; syncOnly?: boolean; buttons?: Array<{ id: string; label: string }>; onSent?: (s: { channel: string; messageId: string }) => void },
   ): Promise<void> => {
     const adapter = (opts.imAdapters ?? []).find((a) => a.channel === target.channel);
-    if (!adapter) return;
+    if (!adapter) throw new Error('adapter-unavailable');
     const tag = sessionTag(msg.cwd);
     let sent: { messageId: string };
     if (msg.text !== undefined) {
       const text = `${tag}${msg.text}`;
       sent = await adapter.send({ kind: 'text', text });
+      if (!sent.messageId?.trim()) throw new Error('missing-message-id');
     } else {
       // A HELD sub-agent card (agentId present) has no parallel terminal dialog
       // while it's held — unlike a main-session card, answering remotely is the
@@ -502,6 +538,9 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
       // tag still comes first, this only appends after the title.
       const title = msg.title ? `${tag}${msg.title}${msg.agentId ? ' · sub-agent' : ''}` : undefined;
       const body = msg.body ?? '';
+      // 在发卡前关联原生审批，覆盖飞书返回消息 ID 之前就已交还的情况。
+      const handback = msg.requestId ? permissionRouter.orcaHandback(msg.requestId) : undefined;
+      const settlement = msg.requestId ? permissionRouter.orcaSettlement(msg.requestId) : undefined;
       sent = await adapter.send({
         kind: 'card',
         ...(title ? { title } : {}),
@@ -517,18 +556,33 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
         // sub-agents at all.
         ...(msg.buttons ? { buttons: msg.buttons } : msg.requestId ? { buttons: msg.ask
           ? askButtons(msg.requestId, msg.ask.batch, 0, [])
+          : handback?.stopOptionId
+          ? [
+              { id: `approve:${msg.requestId}`, label: 'Allow once' },
+              { id: `stopturn:${msg.requestId}`, label: 'Stop turn' },
+              { id: `handback:${msg.requestId}`, label: 'Answer in Orca' },
+            ]
+          : permissionRouter.requiresLocalReview(msg.requestId)
+          ? [
+              { id: `deny:${msg.requestId}`, label: 'Deny' },
+              { id: `handback:${msg.requestId}`, label: 'Answer at the terminal instead' },
+            ]
           : [
               { id: `approve:${msg.requestId}`, label: 'Allow' },
               { id: `deny:${msg.requestId}`, label: 'Deny' },
               // Payload is requestId-only — the tool name goes in the LABEL, not
               // the callback data, which Telegram caps at 64 bytes and over which
               // it rejects the entire card. The daemon resolves the name from the
-              // pending request (permissionRouter.toolNameFor).
-              ...(msg.toolName ? [{ id: `allowtool:${msg.requestId}`, label: `Always allow ${msg.toolName}` }] : []),
-              { id: `pause:${msg.requestId}`, label: 'Pause approvals' },
+              // pending request (permissionRouter.answerAlways).
+              ...(msg.toolName && permissionRouter.canGrant(msg.requestId) ? [{ id: `allowtool:${msg.requestId}`, label: `Allow ${msg.toolName} in tlive this session` }] : []),
+              ...(permissionRouter.isOrca(msg.requestId)
+                ? [{ id: `handback:${msg.requestId}`, label: 'Answer in Orca' }]
+                : [{ id: `pause:${msg.requestId}`, label: 'Pause tlive approvals for all agents' }]),
               ...(msg.agentId ? [
                 { id: `handback:${msg.requestId}`, label: 'Answer at the terminal instead' },
                 { id: 'mode:full', label: 'Stop holding sub-agents' },
+              ] : msg.syncOnly ? [
+                { id: `handback:${msg.requestId}`, label: 'Answer at the terminal instead' },
               ] : []),
             ],
         } : {}),
@@ -539,24 +593,53 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
           // Submit + Send side by side read as two competing actions).
           // single → typed text answers directly (askinput:<rid>).
           const q = msg.ask.batch.questions[0];
+          const actionId = askActionId(msg.requestId, msg.ask.batch, 0);
           return {
             ask: { question: q.question, ...(q.header ? { header: q.header } : {}), options: q.options, multiSelect: q.multiSelect },
-            inputAction: q.multiSelect
-              ? { id: `asksubmit:${msg.requestId}`, placeholder: 'Type something (optional — sent with your ticks)', submitLabel: 'Submit' }
-              : { id: `askinput:${msg.requestId}`, placeholder: 'Type your own answer', submitLabel: 'Send' },
+            inputAction: permissionRouter.isOrca(msg.requestId) ? undefined : q.multiSelect
+              ? { id: `asksubmit:${actionId}`, placeholder: 'Type something (optional — sent with your ticks)', submitLabel: 'Submit' }
+              : { id: `askinput:${actionId}`, placeholder: 'Type your own answer', submitLabel: 'Send' },
           };
         })() : {}),
       });
+      if (!sent.messageId?.trim()) throw new Error('missing-message-id');
       if (msg.requestId) {
+        const rid = msg.requestId;
+        const update = (label: string, settledBody = body) => editQueue.enqueue(rid, () => editSettledCard(adapter, sent.messageId,
+          { kind: 'card', title: `${label} · ${title ?? ''}`, body: settledBody }, logJson));
+        // 同一队列先去掉按钮，再写入宿主确认的终态。此处不重新注册卡片或触发审批。
+        if (handback) void handback.outcome.then(label => {
+          if (handback.active && label) void update(label);
+        });
+        // 审批可能在网络返回前被交还、取消或从别处作答。迟到的卡不能重新注册。
+        if (!permissionRouter.isPending(rid)) {
+          if (handback?.active || !settlement) {
+            await update(handback?.active ? 'Answer in Orca' : 'Closed');
+          } else {
+            const { decision, outcomeLabel, answer } = await settlement;
+            const card = settledCard(body, decision, outcomeLabel, answer);
+            await update(card.label, card.settledBody);
+          }
+          return;
+        }
         const list = sentCards.get(msg.requestId) ?? [];
         list.push({ channel: target.channel, messageId: sent.messageId, title: title ?? '', body, tag });
         sentCards.set(msg.requestId, list);
+        // 发卡期间看板或另一通道可能已切题，立即把迟到的旧按钮更新到当前题。
+        if (msg.ask && askFlow.peek(rid)?.version) repaintAsk(rid);
       }
     }
     if (msg.cwd) rememberMsg(target.channel, sent.messageId, msg.cwd);
     // Reported rather than returned: the return type is part of the router's dep
     // contract (Promise<void>), and only this one caller needs the id back.
     msg.onSent?.({ channel: target.channel, messageId: sent.messageId });
+  };
+
+  // 通知互相独立。审批则必须将失败传回路由，由路由判断还有没有作答入口。
+  const sendNotice = (target: PermChat, msg: Parameters<typeof sendToChat>[1]): void => {
+    void sendToChat(target, msg).catch(() => {
+      logJson('notify.undelivered', { channel: target.channel, key: msg.cwd, reason: 'send-failed' });
+    });
   };
 
   /** Sub-agent pass-through notices, so each can retire itself when that
@@ -590,7 +673,7 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
     const { title, body } = renderWaiting(e, lang);
     logJson('desktop.notify', { kind: e.kind, key: e.key });
     opts.onLog?.('desktop.notify', { kind: e.kind, key: e.key });
-    void desktop.notify(title, body);
+    void desktop.notify(title, body).catch(() => logJson('notify.undelivered', { channel: 'desktop', key: e.key }));
   };
 
   /** The sub-agent's tool ran, so its dialog was answered at the keyboard. Mark
@@ -638,6 +721,13 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
    *  be able to reset what tlive has already reported about it. Everything
    *  else here is idempotent and runs either way. */
   const retireGoneSession = (key: string, cwd: string, sessionId?: string, verified = false): void => {
+    orca?.stop(key);
+    permissionRouter.clearGrants(key);
+    if (vendorHooks.delete(key)) {
+      permissionRouter.cancel({ key, sessionId });
+      cancelDeathReport(key);
+      endDeathEpisode(key);
+    }
     clearLocalPrompt(key, sessionId, cwd);
     // A session that is gone announces nothing — there is nobody to call back.
     // The pending DEATH report is deliberately not cancelled here: see
@@ -653,6 +743,15 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
   // replies still route to.
   const sweeper = setInterval(() => {
     const before = new Map(sessions.list().map((s) => [s.id, s.cwd]));
+    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+    for (const key of vendorHooks) {
+      const s = sessions.get(key);
+      if (!s || s.kind === 'wrapped') { vendorHooks.delete(key); continue; }
+      if (s.pid || s.lastActivityAt > cutoff || permissionRouter.hasPendingFor({ key }) || continueGrace.has(key) || pendingDeath.has(key)) continue;
+      retireGoneSession(key, s.cwd, undefined, true);
+      sessions.remove(key);
+      events.broadcast({ type: 'session-remove', id: key });
+    }
     for (const f of sweepDeadSessions(sessions, pidAlive)) {
       events.broadcast(f);
       if (f.type === 'session-remove') retireGoneSession(f.id, before.get(f.id) ?? '', undefined, true);
@@ -660,8 +759,21 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
   }, opts.sweepMs ?? 30_000);
   sweeper.unref();
 
-  const OUTCOME: Record<string, string> = { allow: 'Allowed', deny: 'Denied', defer: 'Timed out', local: 'Answered in terminal', gone: 'Session ended', handback: 'Handed back to the terminal' };
+  const OUTCOME: Record<string, string> = { allow: 'Allowed', deny: 'Denied', stop: 'Turn stopped', defer: 'Timed out', local: 'Answered in terminal', gone: 'Session ended', handback: 'Handed back to the terminal' };
+  const settledCard = (body: string, decision: string, outcomeLabel: string | undefined, askAnswer: string | null, message?: string) => {
+    const label = outcomeLabel ?? (askAnswer ? 'Answered'
+      : decision === 'deny' && message ? 'Denied with guidance'
+      : (OUTCOME[decision] ?? decision));
+    const settledBody = askAnswer
+      ? `${body}\n\n> Answered: ${askAnswer}`
+      : decision === 'deny' && message
+      ? `${body}\n\n> ${message.split('\n').join('\n> ')}`
+      : body;
+    return { label, settledBody };
+  };
 
+  // 看板每个会话只有一个展示位，保留较早的并行请求。
+  const pendingViews = new Map<string, { key: string; pending: NonNullable<SessionView['pending']> }>();
   const permissionRouter = new PermissionRouter({
     configuredChats,
     sendToChat: (t, card) => sendToChat(t, card),
@@ -687,7 +799,7 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
         // several questions, and the answer is built by spreading that input.
         if (batch) return { ...renderAskBody(batch, 0), ask: { batch, input: req.input } };
       }
-      return renderApprovalCard({ toolName: req.toolName, input: req.input });
+      return renderApprovalCard(req);
     },
     graceSec: () => Math.max(cfg.approvals?.approvalGraceSec ?? 10, 0),
     // Sub-agents pass through on 'full' (tlive transparent — no tlive-introduced
@@ -764,7 +876,7 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
         }
       }
     },
-    onPending: ({ key, cwd, requestId, title, body, toolName, input, ask }) => {
+    onPending: ({ key, cwd, requestId, title, body, toolName, input, ask, syncOnly }) => {
       // A permission request can be the FIRST thing the daemon ever hears
       // about this session (e.g. right after a daemon restart) — register it
       // before the notification below renders a `sessionLabel(key)` label, same
@@ -795,12 +907,19 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
       // requestIds in onAction below (a deny would feed the agent a bogus
       // "Denied via tlive" answer to its own question — the reason ask cards
       // used to be hidden from the web entirely).
-      events.broadcast({ type: 'session-upsert', session: sessions.upsert({ key, cwd, status: 'waiting-approval', pending: {
-        requestId, title, body, toolName, seenAt: Date.now(),
+      const pending = {
+        requestId, title, body, seenAt: Date.now(),
+        // 旧看板只有 Allow/Deny，不能表达停止本轮。这类请求仅在 Orca 和飞书操作。
+        ...(permissionRouter.orcaHandback(requestId)?.stopOptionId ? { local: true } : {}),
+        ...(permissionRouter.canGrant(requestId) ? { toolName } : {}),
+        ...(permissionRouter.requiresLocalReview(requestId) ? { localReview: true } : {}),
+        ...(syncOnly ? { syncOnly: true } : {}),
         ...(ask ? { ask: askView(ask.batch, 0) } : {}),
-      } }) });
+      };
+      pendingViews.set(requestId, { key, pending });
+      events.broadcast({ type: 'session-upsert', session: sessions.upsert({ key, cwd, status: 'waiting-approval', pending }) });
     },
-    onResolved: ({ key, cwd, requestId, decision, message, updatedInput }) => {
+    onResolved: ({ key, cwd, requestId, decision, message, updatedInput, outcomeLabel }) => {
       // A permission_prompt that raced ahead of this request's registration
       // (issue #49) tracked the SAME dialog — retire it with the request, so a
       // later local answer for this session does not keep reading as a dialog
@@ -810,12 +929,15 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
       localPrompts.clear({ key });
       askFlow.end(requestId); askOwner.delete(requestId); // no leak — covers defer/timeout/local-answer paths that skip asksubmit:/askskip: entirely
       const isAsk = askRequestIds.delete(requestId); // true only for an AskUserQuestion card (Minor 4)
-      // Only touch the session view if THIS request still owns the pending slot —
-      // with two concurrent approvals on one key, resolving A must not wipe B's
-      // indicator (registry holds a single pending; B's card/router entry live on).
+      pendingViews.delete(requestId);
       if (sessions.get(key)?.pending?.requestId === requestId) {
-        // Non-approved outcomes (deny/defer) leave the session idle; only allow → active.
-        events.broadcast({ type: 'session-upsert', session: sessions.upsert({ key, cwd, status: decision === 'allow' ? 'active' : 'idle', pending: null }) });
+        // 只恢复路由仍持有的请求。整轮取消时，其他卡片可能也已结算，回调尚未运行。
+        let pending: SessionView['pending'] | null = null;
+        for (const [id, view] of pendingViews) {
+          if (view.key === key && permissionRouter.isPending(id)) pending = view.pending;
+        }
+        const status = pending ? 'waiting-approval' : decision === 'allow' ? 'active' : 'idle';
+        events.broadcast({ type: 'session-upsert', session: sessions.upsert({ key, cwd, status, pending }) });
       }
       // Rewrite the IM cards to their outcome (buttons removed) — no zombie cards.
       const cards = sentCards.get(requestId);
@@ -835,23 +957,35 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
           // updatedInput.answers — single source of truth with buildAskUpdatedInput.
           // 带理由的拒绝(引用回复而来)vs 点按钮的光秃秃拒绝 —— 回写卡要看得出
           // 区别,所以用户知道这次拒绝是"说了理由"还是"就是不批"(Task 7)。
-          const askAnswer = isAsk ? extractAskAnswer(updatedInput) : null;
-          const label = askAnswer ? 'Answered'
-            : decision === 'deny' && message ? 'Denied with guidance'
-            : (OUTCOME[decision] ?? decision);
-          const settledBody = askAnswer
-            ? `${c.body}\n\n> Answered: ${askAnswer}`
-            : decision === 'deny' && message && !isAsk
-            ? `${c.body}\n\n> ${message.split('\n').join('\n> ')}`
-            : c.body;
-          // Queued (not a bare fire-and-forget edit) — this settlement edit is
-          // always enqueued LAST for requestId, so it always lands last too,
-          // even if an earlier toggle edit for the same rid is still in flight.
-          void editQueue.enqueue(requestId, () => adapter.edit(c.messageId, { kind: 'card', title: `${label} · ${c.title}`, body: settledBody }));
+          const { label, settledBody } = settledCard(c.body, decision, outcomeLabel,
+            isAsk ? extractAskAnswer(updatedInput) : null, isAsk ? undefined : message);
+          // 摘除按钮的编辑排在所有交互之后。交还 Orca 时，最终结果仍走同一队列。
+          void editQueue.enqueue(requestId, () => editSettledCard(adapter, c.messageId, { kind: 'card', title: `${label} · ${c.title}`, body: settledBody }, logJson));
         }
       }
     },
   });
+
+  const senderGuard = new SenderGuard(cfg.allowedSenders);
+  if (senderGuard.invalidField) logJson('config.invalid', { field: senderGuard.invalidField });
+  const orcaMode = () => {
+    try {
+      const active = loadConfig(opts.home);
+      if (active.orca?.profile === cfg.orca?.profile &&
+          JSON.stringify(active.allowedSenders) === JSON.stringify(cfg.allowedSenders)) return effectiveMode(active.mode);
+    } catch { /* 配置不可读时只保留本地审批。 */ }
+    return 'off';
+  };
+  const orca = cfg.orca?.profile && cfg.adapters.feishu?.chatId && !senderGuard.invalidField && cfg.allowedSenders.some(s => s.channel === 'feishu')
+    ? orcaApprovals(cfg.orca.profile, permissionRouter, orcaMode, approvalWindow(cfg.approvals).timeoutSec,
+      reason => logJson('orca.approval', { reason }))
+    : undefined;
+  const watchOrca = (key: string, cwd: string, sessionId: string, vendor?: HookVendor, id?: string) => {
+    if (!cfg.orca?.profile || id === undefined || (vendor !== 'codex' && vendor !== 'antigravity')) return false;
+    if (orca) orca.watch({ key, cwd, sessionId, vendor }, id);
+    else logJson('orca.approval', { reason: 'missing-feishu-chat-or-allowlist' });
+    return true; // 已选择原生通道，任何故障都只留本地，不重新阻塞宿主。
+  };
 
   const continueBroker = new ContinueBroker();
   let latestContinueId: string | null = null;
@@ -940,7 +1074,7 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
     for (const t of configuredChats()) {
       // requestId 不进显示文本:回复路由走 replyToMessageId,不解析正文。
       const raw = req.context === TURN_FINISHED_SENTINEL ? '' : req.context;
-      void sendToChat(t, {
+      sendNotice(t, {
         title: 'Turn finished',
         body: buildContinueCardBody(raw),
         cwd: req.cwd,
@@ -1054,9 +1188,9 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
       // the third reason: this surface had already said it.
       logJson('notify.death', { key, resumed: false, desktop: rang, muted: silenced, delivered: fresh, repeats });
       if (!fresh) return;
-      const body = message.startsWith('⚠️') ? message : `⚠️ ${message}`;
+      const body = maskSecrets(message.startsWith('⚠️') ? message : `⚠️ ${message}`);
       // cwd carries the resolved KEY so the label tag + reply-routing map are consistent.
-      void Promise.all(configuredChats().map((t) => sendToChat(t, { text: body, cwd: key }))).catch(() => undefined);
+      for (const target of configuredChats()) sendNotice(target, { text: body, cwd: key });
     }, graceSec * 1000);
     timer.unref();
     pendingDeath.set(key, { text, message, timer, repeats });
@@ -1124,8 +1258,10 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
         // UserPromptSubmit — and `session-end` is an archived thread. Item and
         // turn level events are the finished turn talking, not the user.
         if (ev.event === 'prompt') cancelTurnAnnouncement(key);
-        else if (ev.event === 'session-end') cancelContinueCard(key);
-        events.broadcast(applyMonitorEvent(sessions, ev, key));
+        else if (ev.event === 'session-end') retireGoneSession(key, ev.cwd, ev.sessionId);
+        if (ev.event !== 'activity' || !permissionRouter.hasPendingFor({ key })) {
+          events.broadcast(applyMonitorEvent(sessions, ev, key));
+        }
       },
       onResumePrompt: onCodexResumePrompt,
       windowSec: () => approvalWindow(cfg.approvals).timeoutSec,
@@ -1140,12 +1276,12 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
       // holding: the machine and the dashboard, never IM — a phone cannot
       // answer a terminal prompt, so that message would be pure anxiety with
       // no exit.
-      onNativePrompt: ({ key, cwd, detail }) => {
-        deliver({ key, label: sessionLabel(key), kind: 'localPrompt', detail });
+      onNativePrompt: ({ key, cwd, detail, restored }) => {
+        if (!restored) deliver({ key, label: sessionLabel(key), kind: 'localPrompt', detail });
         events.broadcast({ type: 'session-upsert', session: sessions.upsert({ key, cwd, status: 'waiting-approval', pending: { requestId: `local:${key}`, title: 'Permission needed', body: detail, local: true, seenAt: Date.now() } }) });
       },
       onNativePromptResolved: ({ key }) => {
-        if (sessions.get(key)?.pending?.local) {
+        if (sessions.get(key)?.pending?.requestId === `local:${key}`) {
           events.broadcast({ type: 'session-upsert', session: sessions.upsert({ key, cwd: key, pending: null }) });
         }
       },
@@ -1154,25 +1290,30 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
     codexResume = (threadId, input) => codexCompanion!.resume(threadId, input);
   };
 
-  const custody = await ensureAppServer({
-    logPath: join(opts.home, 'codex-appserver.log'),
-    // Logged, not just stored: diagnosing a silent companion used to mean
-    // reading `connect failed` spam and guessing, because custody itself left
-    // no trace of whether it had adopted an app-server, started one, or given
-    // up on both.
-    onStateChange: (s) => {
-      codexState = s;
-      logJson('codex.appserver', { state: s });
-      if (s === 'running') startCodexCompanion();
-    },
-  }).catch(() => null);
+  const companionDisabled = cfg.codex?.companion === false;
+  const custody = companionDisabled
+    ? null
+    : await ensureAppServer({
+        logPath: join(opts.home, 'codex-appserver.log'),
+        // Logged, not just stored: diagnosing a silent companion used to mean
+        // reading `connect failed` spam and guessing, because custody itself left
+        // no trace of whether it had adopted an app-server, started one, or given
+        // up on both.
+        onStateChange: (s) => {
+          codexState = s;
+          logJson('codex.appserver', { state: s });
+          if (s === 'running') startCodexCompanion();
+        },
+      }).catch(() => null);
   if (custody) logJson('codex.appserver', { adopted: custody.adopted });
+  else if (companionDisabled) logJson('codex.appserver', { state: 'off', reason: 'disabled' });
   // win32 is the only outcome with no custody at all, and the only one nothing
   // retries out of: `codex app-server` is not wired up there.
   else logJson('codex.appserver', { state: 'off', reason: 'win32' });
 
   // Upstream actions from a dashboard client (/ws/events): approve/ask/reply/mute.
   const onAction = (action: import('../web/event-hub.js').EventAction): void => {
+    if ('requestId' in action && permissionRouter.orcaHandback(action.requestId)?.stopOptionId) return;
     switch (action.type) {
       case 'approve': {
         // An ask card must not be answered through generic approve/deny (#50):
@@ -1183,8 +1324,9 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
           console.log(`[web] generic approve on an ask card ignored: requestId=${action.requestId}`);
           return;
         }
-        if (action.approved && action.alwaysAllowTool) policyState.allowTools?.add(action.alwaysAllowTool);
-        const hit = permissionRouter.answer(action.requestId, action.approved);
+        const hit = action.approved && action.alwaysAllowTool
+          ? permissionRouter.answerAlways(action.requestId)
+          : permissionRouter.answer(action.requestId, action.approved);
         if (!hit) {
           // 同 IM 卡:daemon 重启后 dashboard 也可能残留旧的 pending 按钮
           // (reconcile() 通常会先一步清掉,但重连竞态下点击仍可能先到达)。
@@ -1195,16 +1337,21 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
         }
         return;
       }
+      case 'handback':
+        permissionRouter.handBack(action.requestId);
+        return;
       case 'ask': {
         // AskUserQuestion from the dashboard — the SAME flow the IM buttons
         // drive, so a multi-question batch advances identically whichever
         // surface you use, and the other surface repaints to match. Skip =
         // allow with NO updatedInput = pass-through, the local selector stays
         // yours — never an auto-answer, and never a half-answered batch.
-        if (!askFlow.peek(action.requestId)) {
+        const state = askFlow.peek(action.requestId);
+        if (!state) {
           console.log(`[web] stale ask tapped: requestId=${action.requestId} (already resolved / daemon restarted)`);
           return;
         }
+        if (action.version !== state.version) return;
         if (action.skip) {
           askFlow.end(action.requestId);
           permissionRouter.answer(action.requestId, true);
@@ -1217,8 +1364,7 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
         // The dashboard sends the whole selection at once (single-pick or a
         // Submit'd checkbox set), so seed the flow's picks then submit.
         for (const i of action.picks) askFlow.toggle(action.requestId, i);
-        const single = askFlow.peek(action.requestId);
-        const step = single && !single.batch.questions[single.cursor].multiSelect && action.picks.length === 1 && !action.text
+        const step = !state.batch.questions[state.cursor].multiSelect && action.picks.length === 1 && !action.text
           ? askFlow.pick(action.requestId, action.picks[0])
           : askFlow.submit(action.requestId, action.text);
         if (step.kind === 'render') repaintAsk(action.requestId);
@@ -1261,8 +1407,6 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
     }
   }
 
-  const senderGuard = new SenderGuard(cfg.allowedSenders);
-
   // Windows: the CLI/hook clients dial the named pipe (defaultSocketPath) —
   // the server must listen on the SAME endpoint, not a filesystem path.
   const sockPath = daemonSocketPath(opts.home);
@@ -1276,7 +1420,10 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
   const runtimeSet = (key: RuntimeKey, enabled: boolean): void => {
     switch (key) {
       case 'mute': muted = enabled; return; // /mute on ⇒ muted (quiet)
-      case 'trust': policyState.trustUntilRevoked = enabled; return;
+      case 'trust':
+        policyState.trustUntilRevoked = enabled;
+        if (!enabled) permissionRouter.clearGrants();
+        return;
       // `/safe off` reverts to whatever the config asked for, not to a
       // hard-coded 'readonly' — that used to silently switch read-only
       // auto-allow ON for a user who had never opted into any auto-approval.
@@ -1335,15 +1482,36 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
           runtimeSet(req.key, req.enabled);
           reply({ kind: 'ack' });
           return;
+        case 'hook.cancel': {
+          const key = resolveKey(req.sessionId, req.cwd, req.wrappedId, req.vendor);
+          cancelTurnAnnouncement(key);
+          // 中断立即撤销操作权。已有的 Codex 命令卡只等原审批回执，不凭中断推断选项。
+          const settleOrcaCommands = req.vendor === 'codex' && !!orca?.interrupt(key);
+          if (!settleOrcaCommands) orca?.stop(key);
+          permissionRouter.cancel({ key, sessionId: req.sessionId, matchAgent: null, settleOrcaCommands });
+          clearLocalPrompt(key, req.sessionId, req.cwd);
+          if (sessions.get(key)) {
+            events.broadcast({ type: 'session-upsert', session: sessions.upsert({ key, cwd: req.cwd, status: 'idle' }) });
+          }
+          reply({ kind: 'ack' });
+          return;
+        }
         case 'hook.permission.request': {
-          const key = resolveKey(req.sessionId, req.cwd, req.wrappedId);
+          const key = resolveKey(req.sessionId, req.cwd, req.wrappedId, req.vendor);
+          ensureVendorLabel(key, req.cwd, req.vendor);
+          if (watchOrca(key, req.cwd, req.sessionId, req.vendor, req.orcaSessionId)) {
+            reply({ kind: 'hook.permission.result', decision: 'defer' });
+            return;
+          }
           const r = await permissionRouter.requestPermission({
-            key, cwd: req.cwd, toolName: req.toolName, input: req.input,
+            key, cwd: req.cwd, toolName: req.toolName, input: req.input, vendor: req.vendor,
             permissionMode: req.permissionMode,
             timeoutSec: clampPermissionTimeout(req.timeoutSec),
             ...(req.sessionId ? { sessionId: req.sessionId } : {}),
             ...(req.agentId ? { agentId: req.agentId } : {}),
             ...(req.headless ? { headless: true } : {}),
+            ...(req.graceSec !== undefined ? { graceSec: req.graceSec } : {}),
+            ...(req.syncOnly ? { syncOnly: true } : {}),
             ...(ctx.onDisconnect ? { onAbandoned: ctx.onDisconnect } : {}),
           });
           // 'gone' = the shim already died — the socket is gone, there is
@@ -1355,30 +1523,49 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
           // pass-through {} — CC then owns the prompt, which is the point.
           reply({
             kind: 'hook.permission.result',
-            decision: r.decision === 'local' || r.decision === 'handback' ? 'defer' : r.decision,
+            ...(r.explicitlyApproved ? { explicitlyApproved: true } : {}),
+            decision: r.decision === 'local' || r.decision === 'handback' || r.decision === 'stop' ? 'defer' : r.decision,
             ...(r.message ? { message: r.message } : {}),
             ...(r.updatedInput !== undefined ? { updatedInput: r.updatedInput } : {}),
           });
           return;
         }
         case 'hook.permission.answer':
+          if (permissionRouter.isOrca(req.requestId)) {
+            reply({ kind: 'error', message: 'Use Orca or the authorized approval card' });
+            return;
+          }
+          if (typeof req.approved !== 'boolean') {
+            reply({ kind: 'error', message: 'hook.permission.answer requires a boolean approved value' });
+            return;
+          }
           permissionRouter.answer(req.requestId, req.approved, req.message);
           reply({ kind: 'ack' });
           return;
         case 'hook.continue.request': {
-          const key = resolveKey(req.sessionId, req.cwd, req.wrappedId);
+          const key = resolveKey(req.sessionId, req.cwd, req.wrappedId, req.vendor);
+          // Codex 的异步提问跨越 Stop，原生卡由宿主状态统一收尾。
+          const keepOrca = req.vendor === 'codex' && !!req.fireAndForget &&
+            watchOrca(key, req.cwd, req.sessionId, req.vendor, req.orcaSessionId);
+          const keepOrcaItem = keepOrca ? orca?.endTurn(key) : undefined;
+          // Antigravity 完成钩子可能抢在审批轮询之前到达，给已展示的请求留出回读机会。
+          if (!keepOrca) {
+            if (req.vendor === 'antigravity' && req.fireAndForget) orca?.endTurn(key);
+            else orca?.stop(key);
+          }
           // Stop = the MAIN session's turn ended; its own still-pending approval
           // card is stale. Scope to matchAgent:null — a backgrounded sub-agent
           // outlives the parent turn and its tool call is still genuinely
           // pending (and has no local answer path), so a parent Stop must NOT
           // sweep sub-agent cards; those clear via their own PostToolUse / deny.
-          permissionRouter.cancel({ key, matchAgent: null });
+          permissionRouter.cancel({ key, matchAgent: null, keepOrcaItem, settleOrcaCommands: keepOrca });
           // A Stop hook can be the FIRST thing the daemon ever hears about this
           // session — a daemon restart under a running session is the common
           // case — and the notification below renders `sessionLabel(key)`.
           // Without this the first notification for that session goes out with
           // no label at all, which is the one thing it cannot afford to omit.
           // Same guard, same reason, as the hook.notify handler's.
+          ensureVendorLabel(key, req.cwd, req.vendor);
           if (!sessions.get(key)) sessions.upsert({ key, cwd: req.cwd });
           // A turn that dies fires StopFailure and no Stop, so arriving here at
           // all is proof the session is working again: whatever was killing its
@@ -1393,9 +1580,29 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
            *  Never waits for the continue broker: that await runs for the whole
            *  window (30 min by default), and a notification delayed by it would
            *  arrive after the thing it announces is over. */
+          const last = typeof req.lastMessage === 'string' ? req.lastMessage : undefined;
           const notifyTurn = (): void => {
-            deliver({ key, label: sessionLabel(key), kind: 'idle', detail: req.lastMessage ?? '' });
+            deliver({ key, label: sessionLabel(key), kind: 'idle', detail: last ?? '' });
           };
+          if (req.fireAndForget) {
+            // 同步 Stop hook(Codex / Antigravity):先立即返回释放 hook 进程,
+            // 再在 daemon 后台异步走 grace 静默门控与飞书纯完成通知。
+            reply({ kind: 'hook.continue.result', reply: null });
+            void (async () => {
+              if (!(await gracePassed(key))) return;
+              if (keepOrca && permissionRouter.hasPendingFor({ key })) return;
+              notifyTurn();
+              events.broadcast({ type: 'session-upsert', session: sessions.upsert({ key, cwd: req.cwd, status: 'idle', ...(last ? { lastMessage: maskSecrets(last) } : {}) }) });
+              if (muted || sessions.get(key)?.muted) return;
+              const raw = last ?? (typeof req.context === 'string' && req.context !== TURN_FINISHED_SENTINEL ? req.context : '');
+              const title = req.turnEnded ? 'Turn ended' : 'Turn finished';
+              const body = buildNotifyOnlyCardBody(raw, req.turnEnded);
+              for (const t of configuredChats()) {
+                sendNotice(t, { title, body, cwd: key });
+              }
+            })().catch(() => logJson('notify.undelivered', { key, reason: 'render-failed' }));
+            return;
+          }
           if (shouldFastNullContinue(configuredChats().length, events.size())) {
             // Nobody can ANSWER (no IM chat, no dashboard client) — don't make
             // the Stop hook sit its full window for nothing. The desktop is not
@@ -1413,7 +1620,6 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
           // 一轮(UserPromptSubmit),就取消,不发续跑卡(消除刷屏);静默才推卡。
           // (async Stop hook 让 turn 立即结束,本 grace 不占用你的终端。)
           if (!(await gracePassed(key))) {
-            events.broadcast({ type: 'session-upsert', session: sessions.upsert({ key, cwd: req.cwd, status: 'active' }) });
             reply({ kind: 'hook.continue.result', reply: null });
             return;
           }
@@ -1429,17 +1635,8 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
           return;
         }
         case 'hook.notify': {
-          const key = resolveKey(req.sessionId, req.cwd, req.wrappedId);
-          // A notify can be the FIRST thing the daemon ever hears about this
-          // session (e.g. right after a daemon restart, for a session that was
-          // already running) — register it before anything below renders a
-          // `sessionTag(key)` label, or the very first line ever sent for this
-          // session goes out with no label at all (the one thing that line
-          // cannot answer on its own). The guard is an optimization, not a
-          // safety belt: only a genuine miss gets this bare upsert, but an
-          // existing entry would survive one anyway — `muted` is not an
-          // UpsertPatch field at all, and continueId/pending/status fall back
-          // to the previous value when the patch omits them.
+          const key = resolveKey(req.sessionId, req.cwd, req.wrappedId, req.vendor);
+          ensureVendorLabel(key, req.cwd, req.vendor);
           if (!sessions.get(key)) sessions.upsert({ key, cwd: req.cwd });
           const s = sessions.get(key);
           if (req.localWaiting) {
@@ -1520,7 +1717,7 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
               deliver({ key, label: sessionLabel(key), kind: wordsAsApproval ? 'localPrompt' : 'localAnswer', detail: req.message });
               // Dashboard: read-only waiting-approval card (pending.local) —
               // visible from anywhere, answerable only at the terminal.
-              if (aboutThisSession) events.broadcast({ type: 'session-upsert', session: sessions.upsert({ key, cwd: req.cwd, status: 'waiting-approval', pending: { requestId: `local:${key}`, title: wordsAsApproval ? 'Permission needed' : 'Needs your answer', answerKind: wordsAsApproval ? 'approve' : 'answer', body: req.message, local: true, seenAt: Date.now() } }) });
+              if (aboutThisSession) events.broadcast({ type: 'session-upsert', session: sessions.upsert({ key, cwd: req.cwd, status: 'waiting-approval', pending: { requestId: `local:${key}`, title: wordsAsApproval ? 'Permission needed' : 'Needs your answer', answerKind: wordsAsApproval ? 'approve' : 'answer', body: maskSecrets(req.message), local: true, seenAt: Date.now() } }) });
               // No IM text for this dialog, ever. It can only be answered at
               // the terminal, and a phone cannot reach a terminal — the message
               // was pure anxiety with no exit. Every channel this daemon
@@ -1632,8 +1829,9 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
           return;
         }
         case 'hook.event': {
-          const key = resolveKey(req.event.sessionId, req.event.cwd, req.wrappedId);
+          const key = resolveKey(req.event.sessionId, req.event.cwd, req.wrappedId, req.vendor);
           const ev = req.event;
+          if (ev.event !== 'session-end') ensureVendorLabel(key, ev.cwd, req.vendor);
           // Local terminal answered a permission dialog → release the parallel
           // remote card (CC dual-channel: PostToolUse = approved locally,
           // PermissionDenied = denied locally, a new prompt = dialog long gone).
@@ -1647,7 +1845,7 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
           // key+tool from cancelling each other's cards.
           if (ev.event === 'activity') {
             // 精确关联:回答者身份(agent_id 缺失 = 主会话)必须与 pending 一致
-            permissionRouter.cancel({ key, toolName: ev.toolName, sessionId: ev.sessionId, matchAgent: ev.agentId ?? null });
+            permissionRouter.cancel({ key, toolName: ev.toolName, sessionId: ev.sessionId, matchAgent: ev.agentId ?? null, skipSync: true });
             // This sub-agent's tool ran ⇒ its dialog was answered at the keyboard.
             // agentId is required, not optional: parallel sub-agents share key +
             // toolName, so matching without it would retire a sibling's notice.
@@ -1666,7 +1864,9 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
             // 主会话新输入 → 主会话上一轮的对话框已没了,撤它的卡。matchAgent:null
             // 精确到主会话:一个 backgrounded 子 agent 的审批与父会话的输入框无关
             // (它仍真在等,且无本地答路 —— 清掉 = 保证被 deny),不得被父 prompt 清场。
-            permissionRouter.cancel({ key, sessionId: ev.sessionId, matchAgent: null });
+            const native = watchOrca(key, ev.cwd, ev.sessionId, req.vendor, req.orcaSessionId);
+            if (!native) orca?.stop(key);
+            permissionRouter.cancel({ key, sessionId: ev.sessionId, matchAgent: null, skipSync: native });
             // New input = a new turn: it cancels a pending continue card and,
             // equally, the report of a turn that died — the session came back.
             cancelTurnAnnouncement(key);
@@ -1677,7 +1877,9 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
             // removed by applyMonitorEvent below anyway).
             retireGoneSession(key, ev.cwd, ev.sessionId);
           }
-          events.broadcast(applyMonitorEvent(sessions, ev, key, req.agentPid));
+          if (!(ev.event === 'activity' && permissionRouter.hasPendingFor({ key }))) {
+            events.broadcast(applyMonitorEvent(sessions, ev, key, req.agentPid));
+          }
           reply({ kind: 'ack' });
           return;
         }
@@ -1688,7 +1890,10 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
         }
         case 'session.unregister': {
           const removed = sessions.unregister(req.id);
-          if (removed) events.broadcast({ type: 'session-remove', id: removed.id });
+          if (removed) {
+            retireGoneSession(removed.id, removed.cwd, undefined, true);
+            events.broadcast({ type: 'session-remove', id: removed.id });
+          }
           reply({ kind: 'ack' });
           return;
         }
@@ -1723,7 +1928,6 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
     setMode: (m) => { writeMode(opts.home, m); logJson('mode.set', { mode: m }); },
     heldSubagentCount: () => permissionRouter.heldSubagentCount(),
     setAutoApprove: (safe: boolean) => runtimeSet('safe', safe),
-    addAllowTool: (tool: string) => { policyState.allowTools?.add(tool); },
     askFlow,
     repaintAsk,
     resolveReply: (channel, messageId) => msgToKey.get(`${channel}:${messageId}`),
@@ -1748,6 +1952,8 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
     clearInterval(sweeper);
     clearInterval(inboxSweeper);
     clearInterval(logRotator);
+    for (const key of continueGrace.keys()) cancelContinueCard(key);
+    for (const key of pendingDeath.keys()) cancelDeathReport(key);
     const forceExit = setTimeout(() => {
       // eslint-disable-next-line no-console
       console.error('tlive daemon: forced exit (event loop did not drain in 2s)');
@@ -1764,6 +1970,7 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
       // resolves — otherwise ipc.close() destroys the connection out from under
       // an in-flight request and it rejects (IpcConnectionClosedError). Flush a
       // tick so the replies write out before we start closing.
+      orca?.close();
       permissionRouter.settleAllPending();
       continueBroker.settleAllPending();
       await new Promise((r) => setImmediate(r));

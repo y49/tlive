@@ -6,7 +6,7 @@
 // explicit trust switch, or `safe` auto-approve. MUST NOT reference any
 // CC/Codex-specific field or path.
 
-import { isDangerous } from './risk.js';
+import { hasKnownSafeInput, isDangerous } from './risk.js';
 
 /** How much auto-approves without a card:
  *  - 'readonly' (default): only read-only tools. Everything else asks.
@@ -21,9 +21,6 @@ export type AutoApprove = 'readonly' | 'safe';
 export interface PolicyState {
   /** Manual "trust switch": while true, everything auto-allows until revoked. */
   trustUntilRevoked: boolean;
-  /** Per-tool "always allow" grants (e.g. 总是允许 Edit). In-memory, cleared on
-   *  restart — a finer notch than the trust switch. Never auto-denies. */
-  allowTools?: Set<string>;
   /** Auto-approve level. Absent = off: nothing is auto-allowed, so tlive never
    *  removes a dialog CC meant to show (see READ_ONLY_TOOLS). */
   autoApprove?: AutoApprove;
@@ -55,10 +52,6 @@ export interface PolicyDecision {
 // 用户可以在 IM 上直接回答(deny+message wire)。
 export const READ_ONLY_TOOLS = new Set<string>(['Read', 'Glob', 'Grep']);
 
-/** MCP tools carry unknown risk (external servers) → never auto-allowed by
- *  `safe`; they must ask. */
-const isMcpTool = (name: string): boolean => name.startsWith('mcp__');
-
 /** The one wording for the `safe` runtime toggle, shared by the CLI
  *  (`tlive safe on|off`) and the IM `/safe on|off` — they flip the same daemon
  *  state, so two hand-written copies would eventually describe it differently.
@@ -71,20 +64,14 @@ export const SAFE_TOGGLE_MESSAGE = {
 
 export function decide(req: PolicyRequest, state: PolicyState): PolicyDecision {
   if (state.trustUntilRevoked) return { decision: 'allow', reason: 'trust-switch' };
-  if (state.allowTools?.has(req.toolName)) return { decision: 'allow', reason: 'always-tool' };
-  if (state.autoApprove !== undefined && READ_ONLY_TOOLS.has(req.toolName)) {
-    return { decision: 'allow', reason: 'read-only' };
-  }
   if (state.autoApprove === 'safe') {
-    // The floor: dangerous ops, MCP/unknown tools, and AskUserQuestion (its own
-    // remote card) always ask — `safe` never lowers this.
-    if (
-      req.toolName !== 'AskUserQuestion' &&
-      !isMcpTool(req.toolName) &&
-      !isDangerous(req.toolName, req.input)
-    ) {
-      return { decision: 'allow', reason: 'safe' };
+    if (!hasKnownSafeInput(req.toolName, req.input) || isDangerous(req.toolName, req.input)) {
+      return { decision: 'ask' };
     }
+    return { decision: 'allow', reason: READ_ONLY_TOOLS.has(req.toolName) ? 'read-only' : 'safe' };
+  }
+  if (state.autoApprove === 'readonly' && READ_ONLY_TOOLS.has(req.toolName)) {
+    return { decision: 'allow', reason: 'read-only' };
   }
   return { decision: 'ask' };
 }

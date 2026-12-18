@@ -72,6 +72,8 @@ async function registerPlugins(sel: VendorSelection): Promise<string> {
       lines.push(`⚠ Codex plugin not registered: ${cx.detail}`);
     }
   }
+  lines.push('Codex (Orca) and Antigravity hooks require manual setup. See docs/manual-hooks.md in the matching source tree.');
+  lines.push('The Codex plugin provides skills only. Disable codex.companion and review /hooks for Codex hook mode.');
   return lines.join('\n') + '\n';
 }
 

@@ -189,7 +189,8 @@ describe('daemon → /ws/events downstream broadcast', () => {
 
     // Answer question 1 from the dashboard — the batch must NOT resolve yet,
     // and BOTH surfaces must move to question 2.
-    ws.send(JSON.stringify({ type: 'ask', requestId: rid, picks: [0] }));
+    const first = { type: 'ask', requestId: rid, version: f.session.pending.ask.version, picks: [0] };
+    ws.send(JSON.stringify(first));
     const second = await waitFor(frames, (x) => x.type === 'session-upsert' && x.session.id === 's2' && x.session.pending?.ask?.index === 1);
     expect(second.session.pending.ask).toMatchObject({ question: 'Second?', index: 1, total: 2 });
     await until(() => {
@@ -199,9 +200,11 @@ describe('daemon → /ws/events downstream broadcast', () => {
     // of them (the badge froze at "Question 1/2" while the body moved on).
     const edited = edits.at(-1) as { title?: string; body: string; buttons?: Array<{ id: string }> };
     expect(edited.body).toContain('Second?');
-    expect(edited.buttons?.map((b) => b.id)).toContain(`askback:${rid}`);
+    expect(edited.buttons?.map((b) => b.id)).toContain(`askback:${rid}@1`);
 
-    ws.send(JSON.stringify({ type: 'ask', requestId: rid, picks: [1] }));
+    ws.send(JSON.stringify(first));
+    ws.send(JSON.stringify({ type: 'ask', requestId: rid, picks: [0] }));
+    ws.send(JSON.stringify({ type: 'ask', requestId: rid, version: second.session.pending.ask.version, picks: [1] }));
     const res = (await p) as { decision: string; updatedInput?: { answers?: Record<string, string> } };
     expect(res.decision).toBe('allow');
     expect(res.updatedInput?.answers).toEqual({ 'First?': 'A', 'Second?': 'Y' });
@@ -432,6 +435,66 @@ describe('daemon → /ws/events downstream broadcast', () => {
     await p;
     await until(() => { expect(edits.length).toBe(1); });
     expect(edits[0].title).toContain('Denied');
+  });
+
+  it.each([true, false])('restores the earlier dashboard request after handback (syncOnly=%s)', async syncOnly => {
+    writeFileSync(join(tmp, 'config.json'), JSON.stringify({ web: { port: 0 }, codex: { companion: false } }));
+    h = await bootstrapDaemon({ home: tmp });
+    const { frames, ws } = await openEventsWs();
+    const ask = (toolName: string) => request({ kind: 'hook.permission.request', cwd: '/repo', sessionId: 'sync',
+      vendor: 'codex', toolName, syncOnly, input: {} }, { socketPath: sock, timeoutMs: 6000 });
+    const a = ask('Bash');
+    const first = await waitFor(frames, x => x.session?.pending?.toolName === 'Bash');
+    const b = ask('Edit');
+    const second = await waitFor(frames, x => x.session?.pending?.toolName === 'Edit');
+    ws.send(JSON.stringify({ type: 'handback', requestId: second.session.pending.requestId }));
+    await b;
+    const restored = h.sessions.get(first.session.id);
+    ws.send(JSON.stringify({ type: 'handback', requestId: first.session.pending.requestId }));
+    await a;
+    expect(restored?.pending?.requestId).toEqual(first.session.pending.requestId);
+    expect(restored?.status).toBe('waiting-approval');
+  });
+
+  it('restores local-only previews and hands back legacy dashboard approvals without grants', async () => {
+    writeFileSync(join(tmp, 'config.json'), JSON.stringify({ web: { port: 0 }, codex: { companion: false } }));
+    h = await bootstrapDaemon({ home: tmp });
+    const { frames, ws } = await openEventsWs();
+    const ask = (content: string) => request({ kind: 'hook.permission.request', cwd: '/repo', sessionId: 'ag',
+      vendor: 'antigravity', syncOnly: true, toolName: 'Write', input: { file_path: '/repo/x', content } }, { socketPath: sock });
+    const a = ask('x'.repeat(801));
+    const first = await waitFor(frames, f => f.session?.pending?.localReview);
+    const b = ask('ok');
+    const second = await waitFor(frames, f => f.session?.pending?.toolName === 'Write');
+    ws.send(JSON.stringify({ type: 'handback', requestId: second.session.pending.requestId }));
+    await b;
+    const restored = h.sessions.get(first.session.id)?.pending;
+    expect(restored?.localReview).toBe(true);
+    expect(restored?.toolName).toBeUndefined();
+    ws.send(JSON.stringify({ type: 'approve', requestId: restored!.requestId, approved: true, alwaysAllowTool: 'Write' }));
+    expect(await a).toEqual({ kind: 'hook.permission.result', decision: 'defer' });
+    frames.length = 0;
+    const c = ask('next');
+    const fresh = await waitFor(frames, f => f.session?.pending?.toolName === 'Write');
+    ws.send(JSON.stringify({ type: 'approve', requestId: fresh.session.pending.requestId, approved: false }));
+    expect(await c).toMatchObject({ kind: 'hook.permission.result', decision: 'deny' });
+  });
+
+  it('allows synchronous dashboard handback without accepting stale tool grants', async () => {
+    writeFileSync(join(tmp, 'config.json'), JSON.stringify({ web: { port: 0 }, codex: { companion: false } }));
+    h = await bootstrapDaemon({ home: tmp });
+    const { frames, ws } = await openEventsWs();
+    await request({ kind: 'hook.event', vendor: 'codex', event: { event: 'session-start', cwd: '/repo', sessionId: 'sync' } }, { socketPath: sock });
+    ws.send(JSON.stringify({ type: 'approve', requestId: 'expired', approved: true, alwaysAllowTool: 'Bash' }));
+    // 收到下一帧才继续，确保过期操作已经过 WebSocket 入站处理。
+    ws.send(JSON.stringify({ type: 'mute', id: 'hook:codex:id:sync', muted: true }));
+    await waitFor(frames, x => x.session?.muted === true);
+    const pending = request({ kind: 'hook.permission.request', cwd: '/repo', sessionId: 'sync', toolName: 'Bash',
+      vendor: 'codex', syncOnly: true, input: { command: 'date' } }, { socketPath: sock, timeoutMs: 6000 });
+    const f = await waitFor(frames, x => x.session?.pending?.toolName === 'Bash');
+    expect(f.session.pending.syncOnly).toBe(true);
+    ws.send(JSON.stringify({ type: 'handback', requestId: f.session.pending.requestId }));
+    expect(await pending).toEqual({ kind: 'hook.permission.result', decision: 'defer' });
   });
 
   it('web approve with alwaysAllowTool auto-allows the next request for that tool', async () => {

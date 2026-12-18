@@ -21,4 +21,7 @@ export function runMode(argv: string[]): void {
   const home = process.env.TLIVE_HOME ?? join(homedir(), '.tlive');
   const path = writeMode(home, arg);
   process.stdout.write(`tlive mode: ${MODE_DESC[arg]}\n(saved to ${path} — takes effect on the next hook event.)\n`);
+  if (arg === 'notify' || arg === 'off') {
+    process.stdout.write('Pending approvals remain active. Select "Answer at the terminal instead" on each synchronous card to hand it back.\n');
+  }
 }

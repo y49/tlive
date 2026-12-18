@@ -50,7 +50,7 @@ tlive run claude   # （可選）包裝工作階段 → 即時網頁終端機 + 
 
 掃一次 QR code，儀表板就會列出所有工作階段並即時串流每一次執行。開啟遠端核准
 （`tlive mode full`）之後，工具呼叫需要核准時，IM 會收到帶 **核准 / 拒絕 /
-永遠允許** 按鈕的卡片，網頁卡片同步亮紅。
+本工作階段允許此工具** 按鈕的卡片，網頁卡片同步亮紅。
 
 ## 兩種整合層級
 
@@ -73,8 +73,8 @@ hooks——續跑卡自帶的「回覆以繼續」提示，已經讓這個區分
 ## 功能一覽
 
 - **模式 —— `off` / `notify`（預設）/ `full` / `all`。** 一個坐在所有細旋鈕
-  之上的粗開關，按「tlive 攔多少」遞增排列。**`off`** 讓每個 hook 都變成
-  no-op（kill switch——不攔截、不通知、不監看、不懶啟動常駐程式）。
+  之上的粗開關。**`off`** 關閉遠端核准、通知和監看。Antigravity 的
+  PreToolUse 仍回傳 `ask`，交由主程式處理。
   **`notify`**（預設）只監看 + 通知，但 shim 在物理上無法扣住或阻擋任何
   核准——每個提示都保持 100% 原生（你本機的終端機對話框，或無頭時 Claude Code
   自己的自動拒絕）；提示在終端機等你時，通知只送到**這台機器**——桌面通知 +
@@ -105,8 +105,8 @@ hooks——續跑卡自帶的「回覆以繼續」提示，已經讓這個區分
   - **呈現** —— diff/指令、高風險樣式標記、金鑰遮蔽。Telegram 卡片克制
     （標題粗體、按鈕純文字；唯一的 emoji 是高風險/錯誤上的 `⚠️`），長 diff 用
     可展開的摺疊——用較新的 Telegram 客戶端呈現最佳。
-  - **高風險開關** —— **「永遠允許 \<工具\>」** 按工具放行（記憶體狀態、重啟歸零；
-    Claude Code 上會遠端替你點掉原生對話框）；`/trust on|off` 整體暫停核准。
+  - **授權範圍** -- 單一工具授權僅限目前的 Agent 工作階段。`/trust on` 全域放行，
+    `/trust off` 或重新啟動常駐程式會清除兩種授權。
   - **子代理預設透傳** —— 在 `full` 下，tlive 回傳 `{}` 交給 Claude Code 原生處理，
     所以它的終端機框和沒裝 tlive 時完全一樣地彈出。**`tlive mode all`** 連
     子代理核准也一併扣住，但代價是真的：對非同步 agent，Claude Code 會在決定
@@ -162,8 +162,7 @@ hooks——續跑卡自帶的「回覆以繼續」提示，已經讓這個區分
 
 Claude Code 外掛裡打包了 9 個 hook 事件、一個 `tlive` skill（用法/診斷/
 安全模型，掛在 `/tlive:*` 命名空間下），以及 `/tlive:url`、`/tlive:status`
-兩個斜線指令。Codex 外掛只帶 skill——Codex 沒有 hook 也不需要，它的整合
-方式是 app-server 伴隨程式（見下文）。廠商會把外掛**複製**進自己的
+兩個斜線指令。Codex 外掛只帶 skill，預設使用 app-server 伴隨程式。廠商會把外掛**複製**進自己的
 快取（Claude Code 是 `~/.claude/plugins/cache`，Codex 是
 `$CODEX_HOME/plugins/cache/tlive/tlive/local/`）——升級 `tlive` 本體之後，
 重跑一次 `tlive setup --hooks-only` 更新這份複本。
@@ -194,8 +193,11 @@ add y49/tlive`，再 `claude plugin install tlive@tlive`，直接從倉庫根的
 
 ## Codex：app-server 伴隨程式
 
-Codex 沒有 hook、也沒有信任這一步——上面 Claude 那套 hooks/信任流程完全
-不適用。tlive 改為連上一個 `codex app-server --listen unix://…` 行程：
+**Orca 與 Antigravity** 請依照[手動設定指南](docs/manual-hooks.md#codex-and-antigravity)操作。
+setup 不會註冊這兩組 hook。使用 Codex hook 時，將 `codex.companion` 設為 `false`，
+重啟 tlive，再用 `/hooks` 審核並信任每條指令。兩組 hook 的完成卡片僅供通知，無法回覆續跑。
+
+預設情況下，tlive 會連上一個 `codex app-server --listen unix://…` 行程。
 如果 tlive 的 socket 路徑上已經有一個在監聽就直接 adopt，沒有就起一個
 （脫離行程群組，帶 respawn/backoff）。你跑的任何 `codex` TUI 都會**自動連上**
 那個 socket——這是 Codex 自身的特性，不是 tlive 每次工作階段去設定的。
@@ -241,17 +243,17 @@ tlive 刻意**不做**「手機從零 vibe coding」——官方遠端做得更�
   tailscale/HTTPS 反向代理）；IM 是推送，網頁需要你自己去拉。
 - **IM 入站**：fail-closed。非設定 chat 的訊息/按鈕一律丟棄；群組情境可加
   `allowedSenders` 按使用者加固。
-- **`/trust on` 與「永遠允許」是高風險開關**：會自動放行。兩者皆為記憶體狀態、
-  常駐程式重啟即清。優先使用按工具放行而非 `/trust`。你自己 Claude 設定裡的
+- **`/trust on` 和工作階段內的單一工具授權** 均可自動放行。以 `/trust off` 或重新啟動常駐程式撤銷。Claude 設定裡的
   `permissions.deny` 永遠贏——hook 無法越過它。
 - **兜底是靜默**：沒設 chat、逾時、常駐程式沒起 → hook 輸出 `{}`，Claude 在
   本機終端機照常提示，就像 tlive 不存在。Claude Code 上本機對話框本來就
   全程活著（平行通道），所以「兜底」只是遠端卡安靜下來而已。
-- **Codex 核准天然 fail-safe**——原生提示永遠不會被 tlive 卡住（沒有視窗，
-  也就沒有逾時）；伴隨程式連不上時 Codex 就走自己的本機核准流程，`tlive
-  status` 會報告 `codex: app-server companion unreachable — approvals
-  local-only`。伴隨程式連線正常時，遠端卡和原生提示同場競速——先答先得，和
-  Claude Code 的平行通道語意一致。
+- **Orca 原生聊天**可開啟[飛書雙端核准](docs/manual-hooks.md#orca-native-approvals)。Codex 和 Antigravity
+  的核准以首個有效答覆為準。Codex 非同步選擇題透過引用訊息作答，請只在一端提交，避免重複回覆。
+- **Codex 伴隨程式** 的遠端卡片和原生提示可同時作答。Codex 和 Antigravity 的
+  hook 預設同步等待遠端核准。選擇卡片上的「Answer at the terminal instead」可交還本機。
+  Antigravity 的核准資訊不完整時，標有「Review locally」的卡片僅能拒絕或交還本機。
+  切換模式只影響新請求，既有卡片需單獨處理。
 
 ## CLI
 
@@ -263,8 +265,7 @@ tlive logs [-f]        看常駐程式日誌
 tlive run <cmd> …      包裝行程：本機終端機 + 網頁終端機
 tlive url              印出儀表板網址 + QR（全螢幕應用蓋住 run 橫幅時用）
 tlive mode off|notify|full|all   設定模式（見「功能一覽」）；下一個 hook 即生效
-tlive hook <event>     hook shim（Claude Code 呼叫，不是給你用的；
-                        Codex 沒有 hook——見 app-server 伴隨程式）
+tlive hook [--codex|--antigravity] <event>     主程式呼叫的 hook 入口
 ```
 
 `setup`、`start`、`stop`、`status`、`logs`、`run`、`url`、`hook` 是凍結面

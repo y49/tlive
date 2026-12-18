@@ -24,8 +24,9 @@ export type EventFrame =
  *  question to the terminal — never an auto-answer), back = step to the
  *  previous question of a multi-question batch. */
 export type EventAction =
+  | { type: 'handback'; requestId: string }
   | { type: 'approve'; requestId: string; approved: boolean; alwaysAllowTool?: string }
-  | { type: 'ask'; requestId: string; picks: number[]; text?: string; skip?: boolean; back?: boolean }
+  | { type: 'ask'; requestId: string; version?: number; picks: number[]; text?: string; skip?: boolean; back?: boolean }
   | { type: 'reply'; requestId: string; text: string }
   | { type: 'mute'; id: string; muted: boolean }
   | { type: 'inject'; id: string; text: string };
@@ -37,6 +38,8 @@ export function parseEventAction(raw: string): EventAction | null {
   if (typeof v !== 'object' || v === null) return null;
   const a = v as Record<string, unknown>;
   switch (a.type) {
+    case 'handback':
+      return typeof a.requestId === 'string' && a.requestId ? { type: 'handback', requestId: a.requestId } : null;
     case 'approve':
       return typeof a.requestId === 'string' && typeof a.approved === 'boolean'
         ? {
@@ -45,9 +48,11 @@ export function parseEventAction(raw: string): EventAction | null {
           } : null;
     case 'ask': {
       if (typeof a.requestId !== 'string') return null;
+      if (a.version !== undefined && (typeof a.version !== 'number' || !Number.isSafeInteger(a.version) || a.version < 0)) return null;
       if (!Array.isArray(a.picks) || !a.picks.every((p) => typeof p === 'number' && Number.isInteger(p) && p >= 0)) return null;
       return {
         type: 'ask', requestId: a.requestId, picks: a.picks as number[],
+        ...(a.version !== undefined ? { version: a.version } : {}),
         ...(typeof a.text === 'string' && a.text.trim() ? { text: a.text } : {}),
         ...(a.skip === true ? { skip: true } : {}),
         ...(a.back === true ? { back: true } : {}),

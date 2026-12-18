@@ -22,6 +22,8 @@ export type SessionKind = 'wrapped' | 'hook';
 
 export interface PendingApproval {
   requestId: string;
+  syncOnly?: boolean;
+  localReview?: boolean;
   /** Which word a surface should use for this one: a yes-or-no decision, or a
    *  question waiting for an answer. Both share the `waiting-approval` status,
    *  because both are genuinely blocked and belong at the same rank — but the
@@ -59,7 +61,7 @@ export interface PendingApproval {
      *  can carry several questions; the daemon owns the cursor and ships one
      *  question at a time, so the card renders a "2/3" badge and a Back
      *  button rather than pretending the batch is a single question. */
-    index: number; total: number;
+    index: number; total: number; version?: number;
   };
 }
 

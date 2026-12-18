@@ -38,8 +38,8 @@ describe('safe auto-approve', () => {
     expect(decide({ toolName: 'Bash', input: { command: 'pnpm test' } }, safe).decision).toBe('allow');
   });
   it('auto-allows edits to ordinary files', () => {
-    expect(decide({ toolName: 'Edit', input: { file_path: '/proj/src/x.ts' } }, safe).decision).toBe('allow');
-    expect(decide({ toolName: 'Write', input: { file_path: '/proj/README.md' } }, safe).decision).toBe('allow');
+    expect(decide({ toolName: 'Edit', input: { file_path: '/proj/src/x.ts', old_string: 'a', new_string: 'b' } }, safe).decision).toBe('allow');
+    expect(decide({ toolName: 'Write', input: { file_path: '/proj/README.md', content: '' } }, safe).decision).toBe('allow');
   });
 
   // The never-auto-allow floor: safe must NOT cross it.
@@ -86,7 +86,7 @@ describe('read-only auto-allow is opt-in', () => {
   });
 
   it("autoApprove 'safe' still covers read-only tools", () => {
-    expect(decide({ toolName: 'Read' }, { trustUntilRevoked: false, autoApprove: 'safe' }).decision).toBe('allow');
+    expect(decide({ toolName: 'Read', input: { file_path: '/proj/x' } }, { trustUntilRevoked: false, autoApprove: 'safe' }).decision).toBe('allow');
   });
 });
 
@@ -103,10 +103,17 @@ describe('SAFE_TOGGLE_MESSAGE', () => {
   });
 });
 
-describe('allowTools (always-allow per tool)', () => {
-  it('allows a granted tool and keeps asking for others', () => {
-    const state = { trustUntilRevoked: false, allowTools: new Set(['Edit']) };
-    expect(decide({ toolName: 'Edit' }, state)).toEqual({ decision: 'allow', reason: 'always-tool' });
-    expect(decide({ toolName: 'Bash' }, state).decision).toBe('ask');
+describe('safe validation', () => {
+  it.each([
+    ['Bash', { command: '  ' }],
+    ['Read', {}],
+    ['Write', { file_path: '/app/x' }],
+    ['Edit', { file_path: '/app/x', old_string: 'a' }],
+    ['Write', { file_path: '/app/../etc/hosts', content: 'a' }],
+    ['Write', { file_path: 'C:\\work\\.ENV', content: 'a' }],
+    ['Write', { file_path: '/app/id_ed25519', content: 'a' }],
+    ['Write', { file_path: '(unknown)', content: 'a' }],
+  ])('asks for %s %j', (toolName, input) => {
+    expect(decide({ toolName, input }, { trustUntilRevoked: false, autoApprove: 'safe' }).decision).toBe('ask');
   });
 });

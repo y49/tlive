@@ -28,6 +28,8 @@ describe('isDangerous', () => {
     expect(isDangerous('Write', { file_path: '/home/y/.ssh/authorized_keys' })).toBe(true);
     expect(isDangerous('Edit', { file_path: '/home/y/project/.env' })).toBe(true);
     expect(isDangerous('Write', { file_path: '/etc/hosts' })).toBe(true);
+    expect(isDangerous('Write', { file_path: '//./etc/hosts' })).toBe(true);
+    expect(isDangerous('NotebookEdit', { file_path: '/app/x', notebook_path: '/app/.env' })).toBe(true);
     expect(isDangerous('Edit', { file_path: '/home/y/.aws/credentials' })).toBe(true);
     expect(isDangerous('Write', { file_path: '/home/y/deploy.pem' })).toBe(true);
   });
