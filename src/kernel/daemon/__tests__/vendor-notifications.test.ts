@@ -411,17 +411,23 @@ async function nativeHost() {
   const fixture = {
     rows: [] as any[], refuse: false, stopBeforeReply: false, refusalReason: 'stale', reads: 0, fence: 4, provider: 'cx', switchOnReceipt: false,
     working: true, waiting: false, queued: [] as object[], dispatch: 'accepted',
+    onPage: undefined as (() => void) | undefined, olderReads: 0, tails: 0, versioned: true,
     submissions: [] as any[],
+    work(count: number) {
+      for (let i = 0; i < count; i++) {
+        this.rows.push({ itemId: 'work-' + this.rows.length, revision: 1, body: { kind: 'tool-call', name: 'shell' } });
+      }
+    },
     reply(text: string, dispatchState = 'accepted') {
       this.rows.push({ itemId: 'orca:reply', revision: 0,
         body: { kind: 'message', role: 'user', blocks: [{ type: 'text', text }] } });
       this.submissions.push({ clientMessageId: 'reply', fence: this.fence, dispatchState });
     },
-    asyncQuestion() {
+    asyncQuestion(number = 1) {
       this.waiting = true;
-      this.rows.push({ itemId: 'async-1', revision: 1, body: { kind: 'message', role: 'assistant',
+      this.rows.push({ itemId: 'async-' + number, revision: 1, body: { kind: 'message', role: 'assistant',
         blocks: [{ type: 'text', text: 'Pick a direction' }, { type: 'tool-call', name: 'request_user_input_async',
-          callId: 'call-1', input: { questions: [{ title: 'Pick a direction', options: ['East', 'West'] }] } }] } });
+          callId: 'call-' + number, input: { questions: [{ title: 'Pick a direction', options: ['East', 'West'] }] } }] } });
     },
     show(itemId: string, body: object = {}) {
       this.rows.push({ itemId, revision: 2, body: {
@@ -442,9 +448,25 @@ async function nativeHost() {
       if (req.method === 'agentSession.history') {
         expect(p.sessionId).toBe(id);
         fixture.reads++;
+        if (p.direction === 'before') {
+          fixture.olderReads++;
+          const change = fixture.onPage;
+          fixture.onPage = undefined;
+          change?.();
+        } else fixture.tails++;
+        const end = p.direction === 'before' ? p.cursor.sequence - 1 : fixture.rows.length;
+        const start = Math.max(0, end - p.limit);
+        const items = fixture.rows.slice(start, end).map((row, i) => ({ ...row, sequence: start + i + 1 }));
+        // Orca 将已有消息的回执放在消息所在页，尚无正文的回执留在尾页。
+        const submissions = fixture.submissions.filter(s => {
+          const index = fixture.rows.findIndex(row => row.itemId === 'orca:' + s.clientMessageId);
+          return index < 0 ? p.direction === 'tail' : index >= start && index < end;
+        });
         result = { ok: true, providerSession: { key: 'session_id', id: fixture.provider },
-          page: { sessionId: id, epoch: 'run', fence: fixture.fence, working: fixture.working, submissions: fixture.submissions, queuedMessages: fixture.queued,
-          actionablePromptIds: fixture.rows.filter(row => row.body.resolution?.state === 'pending').map(row => row.itemId), items: fixture.rows } };
+          page: { sessionId: id, epoch: 'run', fence: fixture.fence, working: fixture.working, submissions, queuedMessages: fixture.queued,
+          liveCursor: fixture.versioned ? { epoch: 'run', sequence: fixture.rows.length } : undefined,
+          hasOlder: start > 0, window: { nextCursor: { epoch: 'run', sequence: start + 1 } }, items,
+          actionablePromptIds: fixture.rows.filter(row => row.body.resolution?.state === 'pending').map(row => row.itemId) } };
       } else if (req.method === 'agent.list') {
         expect(p.state).toBe('waiting');
         result = { agents: fixture.waiting ? [{ orcaSessionId: id, kind: 'chat', agent: 'codex', state: 'waiting' }] : [] };
@@ -464,7 +486,8 @@ async function nativeHost() {
           } } };
         }
       } else if (req.method === 'agentSession.item') {
-        result = { item: fixture.rows.find(row => row.itemId === p.itemId) ?? null };
+        const index = fixture.rows.findIndex(row => row.itemId === p.itemId);
+        result = { item: index < 0 ? null : { ...fixture.rows[index], sequence: index + 1 } };
         if (fixture.switchOnReceipt && result.item?.body.resolution?.state === 'resolved') fixture.fence++;
       } else {
         writes.push(req);
@@ -1484,6 +1507,167 @@ describe.skipIf(process.platform === 'win32')('Orca native prompts', () => {
       expect(writes).toEqual([]);
     } finally { close(); }
   }, 10000);
+
+  it('keeps the same Codex batch usable when work pushes it outside the history tail', async () => {
+    const { id, fixture, sent, edits, writes, pick, click, close } = await nativeHost();
+    try {
+      fixture.asyncQuestion();
+      fixture.rows[0].body.blocks[1].input.questions.push({ title: 'Pick a color', options: ['Blue', 'Red'] });
+      await hook('codex', 'user-prompt-submit', cx, id);
+      await until(() => expect(sent).toHaveLength(1));
+      fixture.work(24);
+      const reads = fixture.reads;
+      await until(() => expect(fixture.reads).toBeGreaterThan(reads + 1));
+      expect(d.permissionRouter.pendingCount()).toBe(1);
+      expect(edits).not.toHaveBeenCalled();
+      pick('ask');
+      await until(() => expect(edits).toHaveBeenCalledOnce());
+      const second = edits.mock.calls[0][1] as Extract<OutgoingMessage, { kind: 'card' }>;
+      expect(second.title).toContain('Question 2/2');
+      fixture.work(100);
+      click(second.buttons!.find(b => b.id.startsWith('ask:'))!.id);
+      await until(() => expect(edits).toHaveBeenCalledTimes(2));
+      expect(writes).toHaveLength(1);
+      expect(writes[0].params.body.blocks[0].text).toBe('> Pick a direction\n\nEast\n\n> Pick a color\n\nBlue');
+      expect(sent).toHaveLength(1);
+    } finally { close(); }
+  });
+
+  it.each(['local', 'skip', 'skip during paging', 'edited', 'overlap', 'new session'] as const)(
+    'rechecks a Codex question outside the history tail on %s', async action => {
+      const { id, fixture, sent, edits, writes, pick, close } = await nativeHost();
+      try {
+        fixture.asyncQuestion();
+        await hook('codex', 'user-prompt-submit', cx, id);
+        await until(() => expect(sent).toHaveLength(1));
+        fixture.work(30);
+        if (action === 'local') fixture.reply('> Pick a direction\n\nWest');
+        if (action === 'skip') fixture.waiting = false;
+        if (action === 'skip during paging') fixture.onPage = () => { fixture.waiting = false; };
+        if (action === 'edited') fixture.rows[0].body.blocks[1].input.questions[0].options[0] = 'North';
+        if (action === 'overlap') fixture.asyncQuestion(2);
+        if (action === 'new session') fixture.fence++;
+        fixture.work(30);
+        if (action !== 'local' && action !== 'skip') pick('ask');
+        await until(() => expect(edits).toHaveBeenCalledOnce());
+        expect(edits.mock.calls[0][1].title).toMatch(action === 'local' ? /^Answered in Orca/ : /^Closed in Orca/);
+        if (action === 'local') expect(edits.mock.calls[0][1].body).toContain('> Answered: West');
+        expect(writes).toEqual([]);
+        expect(sent).toHaveLength(1);
+      } finally { close(); }
+    });
+
+  it.each(['reply', 'new question', 'reply then question', 'queue', 'more work'] as const)(
+    'rechecks the tail when paging races with %s', async change => {
+      const { id, fixture, sent, edits, writes, pick, close } = await nativeHost();
+      try {
+        fixture.asyncQuestion();
+        await hook('codex', 'user-prompt-submit', cx, id);
+        await until(() => expect(sent).toHaveLength(1));
+        fixture.work(75);
+        fixture.onPage = () => {
+          if (change.startsWith('reply')) fixture.reply('> Pick a direction\n\nWest');
+          if (change.endsWith('question')) fixture.asyncQuestion(2);
+          if (change === 'queue') fixture.queued.push({ messageId: 'queued' });
+          if (change === 'more work') fixture.work(1);
+        };
+        pick('ask');
+        await until(() => expect(edits).toHaveBeenCalledOnce());
+        expect(fixture.onPage).toBeUndefined();
+        expect(writes).toHaveLength(change === 'more work' ? 1 : 0);
+        if (change.startsWith('reply')) expect(edits.mock.calls[0][1].body).toContain('> Answered: West');
+      } finally { close(); }
+    });
+
+  it.each(['missing version', 'changing history'])('hands the answer back to Orca on %s', async change => {
+    const { id, fixture, sent, edits, writes, pick, close } = await nativeHost();
+    try {
+      fixture.asyncQuestion();
+      await hook('codex', 'user-prompt-submit', cx, id);
+      await until(() => expect(sent).toHaveLength(1));
+      fixture.work(25);
+      if (change === 'missing version') fixture.versioned = false;
+      else fixture.onPage = () => {
+        fixture.work(1);
+        fixture.onPage = () => fixture.work(1);
+      };
+      pick('ask');
+      await until(() => expect(edits).toHaveBeenCalledOnce());
+      expect(writes).toEqual([]);
+      expect(edits.mock.calls[0][1].title).toMatch(/^Answer in Orca/);
+    } finally { close(); }
+  });
+
+  it.each(['complete', 'shortened'])('keeps overlapping calls local across polls with %s history', async history => {
+    const { id, fixture, sent, edits, writes, close } = await nativeHost();
+    try {
+      fixture.asyncQuestion();
+      await hook('codex', 'user-prompt-submit', cx, id);
+      await until(() => expect(sent).toHaveLength(1));
+      fixture.work(31);
+      if (history === 'shortened') fixture.rows[1] = { itemId: 'partial', revision: 1, shortened: true,
+        body: { kind: 'message', role: 'assistant', blocks: [] } };
+      fixture.asyncQuestion(2);
+      await until(() => expect(edits).toHaveBeenCalledOnce());
+      const tails = fixture.tails;
+      await until(() => expect(fixture.tails).toBeGreaterThan(tails));
+      fixture.work(30);
+      fixture.asyncQuestion(3);
+      await until(() => expect(fixture.tails).toBeGreaterThan(tails + 1));
+      await until(() => expect(fixture.tails).toBeGreaterThan(tails + 2));
+      expect(sent).toHaveLength(1);
+      expect(d.permissionRouter.pendingCount()).toBe(0);
+      fixture.reply('Next');
+      fixture.work(30);
+      fixture.asyncQuestion(4);
+      await until(() => expect(sent).toHaveLength(2));
+      expect(writes).toEqual([]);
+    } finally { close(); }
+  });
+
+  it('finds a user reply between overlapping calls and a new question after idle restart', async () => {
+    const { id, fixture, sent, edits, close } = await nativeHost();
+    try {
+      fixture.asyncQuestion();
+      await hook('codex', 'user-prompt-submit', cx, id);
+      await until(() => expect(sent).toHaveLength(1));
+      fixture.work(30);
+      fixture.asyncQuestion(2);
+      fixture.working = false;
+      await until(() => expect(edits).toHaveBeenCalledOnce());
+      // 冲突撤卡这一轮已空闲，另外三轮后监听器自动退出。
+      const tails = fixture.tails;
+      await until(() => expect(fixture.tails).toBeGreaterThanOrEqual(tails + 3));
+      fixture.reply('Next');
+      fixture.work(75);
+      fixture.asyncQuestion(3);
+      fixture.working = true;
+      await hook('codex', 'user-prompt-submit', cx, id);
+      await until(() => expect(fixture.tails).toBeGreaterThan(tails + 4));
+      expect(sent).toHaveLength(2);
+      expect(d.permissionRouter.pendingCount()).toBe(1);
+    } finally { close(); }
+  });
+
+  it('avoids rescanning unchanged history but still checks the original question', async () => {
+    const { id, fixture, sent, edits, writes, pick, close } = await nativeHost();
+    try {
+      fixture.asyncQuestion();
+      await hook('codex', 'user-prompt-submit', cx, id);
+      await until(() => expect(sent).toHaveLength(1));
+      fixture.work(10000);
+      await until(() => expect(fixture.olderReads).toBeGreaterThan(0));
+      await until(() => expect(fixture.tails).toBeGreaterThanOrEqual(3));
+      const reads = fixture.olderReads;
+      await until(() => expect(fixture.tails).toBeGreaterThanOrEqual(4));
+      expect(fixture.olderReads).toBe(reads);
+      expect(d.permissionRouter.pendingCount()).toBe(1);
+      fixture.rows[0].body.blocks[1].input.questions[0].options[0] = 'North';
+      pick('ask');
+      await until(() => expect(edits).toHaveBeenCalledOnce());
+      expect(writes).toEqual([]);
+    } finally { close(); }
+  });
 
   it('keeps a live Codex async card through Stop and submits a complete batch once', async () => {
     const { id, fixture, sent, edits, writes, pick, click, close } = await nativeHost();

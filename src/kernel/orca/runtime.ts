@@ -4,7 +4,7 @@ import { createConnection } from 'node:net';
 import { dirname, isAbsolute, join } from 'node:path';
 
 export type HistoryRow = {
-  itemId: string; revision: number; shortened?: boolean; recovered?: boolean; agentId?: string;
+  itemId: string; revision: number; sequence: number; shortened?: boolean; recovered?: boolean; agentId?: string;
   body: { kind: string; role?: string; blocks?: {
     type: string; text?: string; name?: string; callId?: string; input?: { questions?: { title: string; options?: string[] }[] };
   }[] };
@@ -93,12 +93,21 @@ export async function localOrca(profile: string) {
       payloadFingerprint: createHash('sha256').update(canonical).digest('hex') };
   }
   return {
-    async history(sessionId: string, limit = 1) {
-      const result = await call('agentSession.history', { sessionId, direction: 'tail', limit });
+    async history(sessionId: string, limit = 1, cursor?: { epoch: string; sequence: number }) {
+      const result = await call('agentSession.history', { sessionId, limit,
+        ...(cursor ? { direction: 'before', cursor } : { direction: 'tail' }) });
       const page = result?.page;
       if (result?.ok !== true || page?.sessionId !== sessionId || !Number.isSafeInteger(page.fence) || page.fence < 1 ||
           !page.epoch || !Array.isArray(page.actionablePromptIds)) throw Error('orca-history');
-      return { submissions: (page.submissions ?? []) as Submission[],
+      const next = page.hasOlder ? page.window?.nextCursor : undefined;
+      if (page.hasOlder && (next?.epoch !== page.epoch || !Number.isSafeInteger(next.sequence) ||
+          next.sequence < 0 || (cursor && next.sequence >= cursor.sequence))) throw Error('orca-history-cursor');
+      // nextCursor 是向前翻页的边界。只有 liveCursor 表示整个会话的最新版本。
+      const live = page.liveCursor;
+      const version: number | undefined = live?.epoch === page.epoch && Number.isSafeInteger(live.sequence) &&
+        live.sequence >= 0 ? live.sequence : undefined;
+      return { version, before: next ? { epoch: page.epoch as string, sequence: next.sequence as number } : undefined,
+        submissions: (page.submissions ?? []) as Submission[],
         items: (page.items ?? []) as HistoryRow[], queued: !!page.queuedMessages?.length,
         providerId: result.providerSession?.id as string | undefined,
         epoch: page.epoch as string, fence: page.fence as number, active: page.actionablePromptIds as string[], working: page.working };

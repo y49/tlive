@@ -40,32 +40,48 @@ function validQuestions(questions: Question[]): boolean {
   return true;
 }
 
+type CallLedger = { calls: Set<string>; blockedAt?: number };
+
 // Codex 的非阻塞提问位于助手消息中。仅处理最新一条完整的根会话提问，
 // 不从展示文字猜选项。多次提问交叠时留在 Orca，以免一个答复同时结算未展示的问题。
-function asyncQuestion(rows: HistoryRow[]) {
+function asyncQuestion(rows: HistoryRow[], ledger?: CallLedger) {
   const questions: Question[] = [];
-  let source: { itemId: string; revision: number; callId: string } | undefined;
+  const pending = [];
+  let incomplete = false;
   for (let i = rows.length - 1; i >= 0; i--) {
     const row = rows[i];
     if (row.agentId || row.body.kind !== 'message') continue;
-    if (row.body.role === 'user') break;
+    if (row.body.role === 'user') {
+      if (ledger?.blockedAt !== undefined && row.sequence > ledger.blockedAt) delete ledger.blockedAt;
+      break;
+    }
     if (row.body.role !== 'assistant') continue;
-    if (row.recovered || row.shortened) return;
+    if (row.recovered || row.shortened) incomplete = true;
     for (const block of row.body.blocks ?? []) {
       if (block.type !== 'tool-call' || block.name !== 'request_user_input_async') continue;
-      const batch = block.input?.questions;
-      if (source || !block.callId || !row.itemId || !Number.isSafeInteger(row.revision) || row.revision < 1 ||
-          !Array.isArray(batch) || !batch.length || batch.length > 4) return;
-      source = { itemId: row.itemId, revision: row.revision, callId: block.callId };
-      for (const q of batch) {
-        if (!Array.isArray(q?.options) || q.options.length > 16 ||
-            q.options.some(label => !usable(label) || /\n/.test(label) || label.trim() !== label)) return;
-        questions.push({ question: q.title, options: q.options.map((label, index) => ({ id: String(index), label })) });
-      }
+      pending.push({ row, block, key: JSON.stringify([row.itemId, block.callId]) });
     }
   }
-  if (!source || !validQuestions(questions)) return;
-  return { ...source, questions };
+  if (incomplete || pending.length !== 1 || ledger?.blockedAt !== undefined) {
+    // 撤卡后，即使又出现新题，也要等主会话用户消息划清前后两次提问的边界。
+    if (ledger) for (const { key, row } of pending) {
+      ledger.calls.add(key);
+      if (Number.isSafeInteger(row.sequence)) ledger.blockedAt = Math.max(ledger.blockedAt ?? 0, row.sequence);
+    }
+    return;
+  }
+  const { row, block, key } = pending[0];
+  const batch = block.input?.questions;
+  if (!block.callId || !row.itemId || !Number.isSafeInteger(row.revision) || row.revision < 1 ||
+      !Number.isSafeInteger(row.sequence) || row.sequence < 0 ||
+      !Array.isArray(batch) || !batch.length || batch.length > 4) return;
+  for (const q of batch) {
+    if (!Array.isArray(q?.options) || q.options.length > 16 ||
+        q.options.some(label => !usable(label) || /\n/.test(label) || label.trim() !== label)) return;
+    questions.push({ question: q.title, options: q.options.map((label, index) => ({ id: String(index), label })) });
+  }
+  if (!validQuestions(questions)) return;
+  return { itemId: row.itemId, revision: row.revision, key, sequence: row.sequence, questions };
 }
 
 type AsyncQuestion = NonNullable<ReturnType<typeof asyncQuestion>>;
@@ -198,7 +214,7 @@ export function orcaApprovals(profile: string, router: PermissionRouter, mode: (
   const watchers = new Map<string, { id: string; stop: () => void; resume: () => void; interrupt: () => boolean; endTurn: () => string | undefined }>();
 
   // 空闲停轮询后仍需识别同一宿主会话的旧项。仅保留 ID，换会话或显式关闭时释放。
-  const seen = new Map<string, { identity: string; prompts: Set<string>; calls: Set<string> }>();
+  const seen = new Map<string, CallLedger & { identity: string; prompts: Set<string> }>();
 
   function watch(session: Session, id: string) {
     if (!/^[a-zA-Z0-9_-]{8,128}$/.test(id) || !session.sessionId) {
@@ -280,18 +296,44 @@ export function orcaApprovals(profile: string, router: PermissionRouter, mode: (
       let ledger = seen.get(key);
       let idle = 0;
       const codex = session.vendor === 'codex';
-      const history = () => host.history(id, codex ? 24 : 1);
-      type Page = Awaited<ReturnType<typeof history>>;
+      type Page = Awaited<ReturnType<typeof host.history>>;
+      const readTail = () => host.history(id, codex ? 24 : 1);
       const sameSession = (page: Page) => page.epoch === epoch && page.fence === fence && page.providerId === providerId;
+      let checked: { ask: AsyncQuestion; version: number } | undefined;
+
+      // 只追溯已发卡的原题，或检查新题与上次冲突之间是否已有用户答复。
+      async function questionHistory(tail: Page, ask = asyncAsk) {
+        const boundary = ask?.sequence ?? ledger?.blockedAt;
+        if (boundary === undefined || !sameSession(tail)) return tail;
+        if (ask && tail.items.some(row => row.itemId === ask.itemId)) return tail;
+        if (!ask && !tail.items.some(row => !row.agentId && row.sequence > boundary &&
+            row.body.role === 'assistant' && row.body.blocks?.some(b => b.name === 'request_user_input_async'))) return tail;
+        // 仅复用同一题已核对过的无冲突区间，不缓存正文。每次仍回读原题以检查修改和删除。
+        if (ask && checked?.ask === ask && checked.version === tail.version) {
+          const original = await host.item(id, ask.itemId);
+          if (original) tail.items.unshift(original);
+          return tail;
+        }
+        let cursor = tail.before;
+        while (enabled() && cursor && cursor.sequence > boundary) {
+          const page = await host.history(id, 48, cursor);
+          if (!sameSession(page)) throw Error('orca-history-session');
+          // 旧页仅保留对话和回执，避免在内存中累积工具输出。等待状态仍以最新页为准。
+          tail.items.unshift(...page.items.filter(row => row.sequence >= boundary && row.body.kind === 'message'));
+          tail.submissions.push(...page.submissions);
+          cursor = page.before;
+        }
+        return tail;
+      }
 
       // Orca 可能先入队、再写消息、最后确认提交。null 表示仍可等待，undefined 表示无法确认。
-      async function readFinal<T>(first: Page | undefined, check: (page: Page) => T | null | undefined) {
+      async function readFinal<T>(ask: AsyncQuestion, first: Page | undefined, check: (page: Page) => T | null | undefined) {
         let result = first ? check(first) : null;
         for (const ms of [100, 200, 400, 800]) {
           if (result !== null) break;
           await delay(ms);
           if (!enabled()) return;
-          const page = await history();
+          const page = await questionHistory(await readTail(), ask);
           if (!enabled() || page.epoch !== epoch || page.fence !== fence || page.providerId !== session.sessionId) return;
           result = check(page);
         }
@@ -300,7 +342,7 @@ export function orcaApprovals(profile: string, router: PermissionRouter, mode: (
 
       function readLocalAnswers(ask: AsyncQuestion, page: Page) {
         let original: ReturnType<typeof localReply>;
-        return readFinal(page, snapshot => {
+        return readFinal(ask, page, snapshot => {
           const reply = localReply(snapshot.items, ask);
           // 首次看到完整答复就固定 ID 和选项，不能用后续替换消息的回执结算。
           if (original && !isDeepStrictEqual(original, reply)) return;
@@ -311,13 +353,18 @@ export function orcaApprovals(profile: string, router: PermissionRouter, mode: (
         });
       }
 
-      async function syncQuestion(page: Page, calls: Set<string>) {
+      async function syncQuestion(page: Page, ledger: CallLedger) {
         // 普通审批和阻塞题仍由 actionablePromptIds 驱动。原生 Skip 不会追加消息，
         // 需同时核对宿主的 waiting 状态，不能单凭历史重新激活旧题。
-        const candidate = !page.active.length && !page.queued && page.providerId === session.sessionId
-          ? asyncQuestion(page.items) : undefined;
+        const question = asyncQuestion(page.items, ledger);
+        const candidate = page.version !== undefined && !page.active.length && !page.queued && page.providerId === session.sessionId
+          ? question : undefined;
         const next = candidate && await host.waiting(id) ? candidate : undefined;
-        if (!enabled() || turnEnd === 'interrupt' || isDeepStrictEqual(next, asyncAsk)) return;
+        if (!enabled() || turnEnd === 'interrupt') return;
+        if (isDeepStrictEqual(next, asyncAsk)) {
+          if (asyncAsk && page.version !== undefined) checked = { ask: asyncAsk, version: page.version };
+          return;
+        }
         // 助手可能继续更新同一条消息。仅当原题及选项完全一致时，沿用原卡和提交闭包。
         if (next && asyncAsk && next.revision > asyncAsk.revision &&
             isDeepStrictEqual({ ...asyncAsk, revision: next.revision }, next)) {
@@ -329,30 +376,37 @@ export function orcaApprovals(profile: string, router: PermissionRouter, mode: (
           router.cancel({ key, nativeItemId: previous.itemId, readOrcaAnswers: () => readLocalAnswers(previous, page) });
         }
         asyncAsk = undefined;
+        checked = undefined;
         answered = false;
         if (!next) return;
         // 版本刷新和 waiting 抖动不构成新提问。展示时即占用，覆盖提交中、交还与回执未知。
-        const call = JSON.stringify([next.itemId, next.callId]);
-        if (calls.has(call)) return;
-        calls.add(call);
+        if (ledger.calls.has(next.key)) return;
+        ledger.calls.add(next.key);
         asyncAsk = next;
         const submit: OrcaSubmit = async (action, input) => {
           const revision = next.revision;
           const text = action === 'allow' && quotedAnswer(next, input);
-          if (!text) return 'local';
+          if (!text || fence === undefined) return 'local';
           // 消息接口没有题目版本条件。发送前再查等待状态和最新消息，不重试未知结果。
-          const waiting = await host.waiting(id);
-          const current = await history();
-          if (!enabled() || !sameSession(current) || current.providerId !== session.sessionId || next.revision !== revision) return 'stale';
-          if (!waiting || asyncAsk !== next || current.active.length || current.queued ||
-              !isDeepStrictEqual(asyncQuestion(current.items), next)) {
-            // 远端已认领原卡，轮询撤销时无法再结算。只读回同一题的本地答案，不再提交。
-            const localAnswers = await readLocalAnswers(next, current);
-            return localAnswers ? { localAnswers } : 'stale';
+          for (let attempt = 0; ; attempt++) {
+            const current = await questionHistory(await readTail(), next);
+            const waiting = await host.waiting(id);
+            if (!enabled() || !sameSession(current) || current.providerId !== session.sessionId || next.revision !== revision) return 'stale';
+            if (!waiting || asyncAsk !== next || current.active.length || current.queued ||
+                !isDeepStrictEqual(asyncQuestion(current.items, ledger), next)) {
+              const localAnswers = await readLocalAnswers(next, current);
+              return localAnswers ? { localAnswers } : 'stale';
+            }
+            // waiting 属于会话，可能在等待另一题。翻页后核对最新版本和队列，只允许重读一次。
+            const latest = await host.history(id);
+            if (!enabled() || !sameSession(latest) || asyncAsk !== next || next.revision !== revision) return 'stale';
+            if (current.version === undefined || latest.version === undefined) return 'local';
+            if (current.version === latest.version && !latest.active.length && !latest.queued) break;
+            if (attempt > 0) return 'local';
           }
-          const sent = await host.answerMessage(id, current.fence, text);
+          const sent = await host.answerMessage(id, fence, text);
           if (sent.state !== 'pending') return sent.state === 'accepted' ? 'accepted' : 'unknown';
-          const accepted = await readFinal(undefined, snapshot => {
+          const accepted = await readFinal(next, undefined, snapshot => {
             const state = receiptState(snapshot.submissions, sent.id, snapshot.fence, { items: snapshot.items, text });
             return state === 'pending' ? null : state === 'accepted';
           });
@@ -365,7 +419,7 @@ export function orcaApprovals(profile: string, router: PermissionRouter, mode: (
       }
       async function poll() {
         if (!enabled()) return stop();
-        const page = await history();
+        const page = await readTail();
         if (ended) return;
         epoch ??= page.epoch;
         fence ??= page.fence;
@@ -390,7 +444,7 @@ export function orcaApprovals(profile: string, router: PermissionRouter, mode: (
           }
           // item 接口没有会话版本，任何本地结论都要在读取后复核会话。
           if (settled?.body?.resolution?.state === 'resolved') {
-            const current = await history();
+            const current = await readTail();
             if (!enabled() || !sameSession(current)) return stop();
           }
           retire(itemId, settled);
@@ -446,7 +500,12 @@ export function orcaApprovals(profile: string, router: PermissionRouter, mode: (
         }
         if (turnEnd === 'interrupt') {
           if (!shown.size) return stop();
-        } else if (codex) await syncQuestion(page, ledger.calls);
+        } else if (codex) {
+          // 空闲恢复时先按会话身份取回冲突记录，再检查用户回复是否已移出尾页。
+          const history = await questionHistory(page);
+          if (!enabled()) return stop();
+          await syncQuestion(history, ledger);
+        }
         idle = (turnEnd || page.working === false) && !live.size && (!asyncAsk || answered) ? idle + 1 : 0;
         if (idle >= 4 || ended) return stop();
         timer = setTimeout(() => void poll().catch(failed), live.size ? 500 : 1000).unref();

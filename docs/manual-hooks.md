@@ -181,7 +181,14 @@ Orca. The original card shows the final result once Orca confirms it.
   or incomplete previews. Native requests ignore tlive auto-allow rules.
 - Codex can also ask a question while continuing to work. tlive looks for
   a single pending `request_user_input_async` call in the latest 24 journal
-  entries and checks that Orca still lists this chat as waiting. A batch
+  entries and checks that Orca still lists this chat as waiting. Once a
+  card is open, tlive follows the original question across history pages.
+  Later tool calls alone do not close the card. When the journal version
+  is unchanged, tlive checks the original message without rereading every
+  page. If questions overlap, answer in Orca. In the same session, tlive
+  waits for a new user message before offering another question in Feishu.
+  Before sending, tlive checks the version and queue again.
+  If the version is unavailable or keeps changing, answer in Orca. A batch
   can have up to four questions with 2–16 distinct options each. Answering
   sends the selected labels as a quoted user message to the same Codex
   conversation, even after the turn ends. This can start a new turn.
