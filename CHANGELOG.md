@@ -1,5 +1,12 @@
 # Changelog
 
+## [5.3.4](https://github.com/y49/tlive/compare/v5.3.3...v5.3.4) (2026-12-21)
+
+
+### Bug Fixes
+
+* stop /safe from allowing tools it cannot vet, and settle Codex approvals one by one ([#113](https://github.com/y49/tlive/issues/113)) ([cad3bfa](https://github.com/y49/tlive/commit/cad3bfaab90b13993723d4106d6ed4e9b2d50bac))
+
 ## [5.3.3](https://github.com/y49/tlive/compare/v5.3.2...v5.3.3) (2026-10-29)
 
 
