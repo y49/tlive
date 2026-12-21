@@ -315,7 +315,7 @@ IM 命令:`/mute on|off`(静音 IM 通知)、`/trust on|off`(暂停审批——�
     //  "readonly" —— 额外放行 Read/Glob/Grep
     //  "safe"     —— 额外放行日常操作(非危险 Bash、非敏感路径的编辑);
     //                危险操作(rm -rf/sudo/curl|sh/敏感路径写入…)、
-    //                MCP/未知工具、AskUserQuestion 仍然发卡
+    //                Codex 文件补丁、MCP/未知工具、AskUserQuestion 仍然发卡
     // 用于自主/agent 驱动场景减少卡量。可用 /safe on|off 实时切换。
     // 绝不越过危险地板——只有 /trust on 才会自动放行危险操作。
     // "autoApprove": "readonly",

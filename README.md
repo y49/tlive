@@ -381,7 +381,8 @@ message to type into that session.
     //  "safe"            — also auto-allow routine ops (non-dangerous Bash,
     //                      edits to non-sensitive paths); dangerous ops
     //                      (rm -rf, sudo, curl|sh, sensitive-path writes…),
-    //                      MCP/unknown tools, and AskUserQuestion still ask.
+    //                      Codex file patches, MCP/unknown tools, and
+    //                      AskUserQuestion still ask.
     // Cuts the card volume for autonomous / agent-driven runs. Toggle live with
     // /safe on|off. Never crosses the danger floor — only /trust on auto-allows
     // dangerous ops.

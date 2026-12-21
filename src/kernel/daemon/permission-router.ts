@@ -132,6 +132,7 @@ interface PendingEntry {
   toolName: string;
   sessionId?: string;
   agentId?: string;
+  nativeId?: string | number;
 }
 
 /** 关联字段匹配:双方都带且非空才比较;任一侧缺失 = 通配(保守,宁可多释放
@@ -156,7 +157,7 @@ export class PermissionRouter {
    *  Keeping them as two required, separate fields is the whole point of this
    *  split — collapsing them back into one is the bug (see bootstrap.ts's
    *  resolveKey doc comment). */
-  async requestPermission(opts: { key: string; cwd: string; toolName: string; input: unknown; permissionMode?: string; timeoutSec?: number; sessionId?: string; agentId?: string; headless?: boolean; onAbandoned?: (cb: () => void) => void }): Promise<{ decision: Decision; message?: string; updatedInput?: unknown }> {
+  async requestPermission(opts: { key: string; cwd: string; toolName: string; input: unknown; permissionMode?: string; timeoutSec?: number; sessionId?: string; agentId?: string; headless?: boolean; nativeId?: string | number; onAbandoned?: (cb: () => void) => void }): Promise<{ decision: Decision; message?: string; updatedInput?: unknown }> {
     // Identity only — the tool input can carry secrets and never goes to the log.
     const who = {
       key: opts.key,
@@ -225,6 +226,7 @@ export class PermissionRouter {
         toolName: opts.toolName,
         ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
         ...(opts.agentId ? { agentId: opts.agentId } : {}),
+        ...(opts.nativeId !== undefined ? { nativeId: opts.nativeId } : {}),
       });
       outcome('held', { requestId, chatTargets: targets.length, webUsable, localUsable, graceSec: this.deps.graceSec(), windowSec: opts.timeoutSec ?? PERMISSION_TIMEOUT_SEC });
       setTimeout(() => {
@@ -387,13 +389,17 @@ export class PermissionRouter {
    *  sessionId:双方都带才比较,缺失 = 通配。
    *  matchAgent 三态:undefined = 任意 agent(prompt/stop 清场);null = 仅主
    *  会话的卡(回答者是主会话,不得误放子 agent 的同 tool 卡);字符串 = 仅该
-   *  agent 的卡。Never auto-allows —— 释放只是 {} pass-through。 */
-  cancel(opts: { key: string; toolName?: string; sessionId?: string; matchAgent?: string | null }): number {
+   *  agent 的卡。Never auto-allows —— 释放只是 {} pass-through。
+   *  nativeId:the vendor's own id for one request, when its protocol has one.
+   *  Exact match only — unlike sessionId, a missing id is NOT a wildcard: the
+   *  caller named one request, and its siblings are still blocking the agent. */
+  cancel(opts: { key: string; toolName?: string; sessionId?: string; matchAgent?: string | null; nativeId?: string | number }): number {
     let n = 0;
     for (const [rid, e] of [...this.pending]) {
       if (e.key !== opts.key) continue;
       if (opts.toolName !== undefined && e.toolName !== opts.toolName) continue;
       if (!fieldMatches(e.sessionId, opts.sessionId)) continue;
+      if (opts.nativeId !== undefined && e.nativeId !== opts.nativeId) continue;
       if (opts.matchAgent !== undefined && e.agentId !== (opts.matchAgent ?? undefined)) continue;
       this.pending.delete(rid);
       this.resolvedBy.set(rid, 'local-terminal');
