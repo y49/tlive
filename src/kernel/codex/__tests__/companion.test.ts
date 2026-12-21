@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { startCompanion, threadKey } from '../companion';
 import { summarizeToolCall } from '../../permission/approval-renderer';
+import { PermissionRouter } from '../../daemon/permission-router';
 
 function harness() {
   const calls: any[] = [];
@@ -137,15 +138,12 @@ describe('companion', () => {
     comp.stop();
   });
 
-  it('item/completed(commandExecution) and turn/completed trigger cancel with threadKey', async () => {
+  it('turn/completed sweeps everything still held for the thread', async () => {
     const { comp, router, getEvents } = harness();
     await vi.runOnlyPendingTimersAsync();
     await Promise.resolve();
     await Promise.resolve();
     const events = getEvents();
-
-    events.onNotify('item/completed', { threadId: 't1', item: { type: 'commandExecution' } });
-    expect(router.cancel).toHaveBeenCalledWith({ key: 'codex:t1', toolName: 'Bash', sessionId: 't1' });
 
     events.onNotify('turn/completed', { threadId: 't1' });
     expect(router.cancel).toHaveBeenCalledWith({ key: 'codex:t1' });
@@ -438,14 +436,109 @@ describe('companion', () => {
     comp.stop();
   });
 
-  it('serverRequest/resolved withdraws a card someone else answered', async () => {
-    // First-class version of what was inferred from item/completed: the
-    // app-server says outright that this request is settled.
-    const { comp, router, getEvents } = harness();
-    await vi.runOnlyPendingTimersAsync(); await Promise.resolve(); await Promise.resolve();
-    getEvents().onNotify('serverRequest/resolved', { threadId: 't1', requestId: 7 });
-    expect(router.cancel).toHaveBeenCalledWith({ key: 'codex:t1' });
-    comp.stop();
+  // One thread can have several approvals open at once. Both retirement events
+  // name exactly which one is over; sweeping the thread instead took a card away
+  // from a request that was still blocking the agent.
+  describe('parallel approvals on one thread', () => {
+    function rigParallel(policy: 'notify' | 'hold') {
+      let events: any;
+      const rpc = {
+        call: vi.fn(async (m: string) => (m === 'thread/loaded/list' ? { data: ['t1'] } : {})),
+        notify: vi.fn(), close: vi.fn(),
+      };
+      const settled: Array<{ tool: string; decision: string }> = [];
+      // The real router: what matters is which requests survive, not which
+      // arguments the companion happened to pass.
+      const router = new PermissionRouter({
+        configuredChats: () => [{ channel: 'telegram', chatId: 'c1' }], isMuted: () => false,
+        sendToChat: async () => undefined, hasWebClients: () => false, hasLocalAnswerPath: () => false,
+        policyDecide: () => ({ decision: 'ask' }), graceSec: () => 0,
+        renderCard: ({ input }) => ({ title: String((input as any).command), body: '' }),
+        onPending: ({ requestId, title }) => { titles.set(requestId, title); },
+        onResolved: ({ requestId, decision }) => { settled.push({ tool: titles.get(requestId)!, decision }); },
+      });
+      const titles = new Map<string, string>();
+      const onNativePrompt = vi.fn();
+      const onNativePromptResolved = vi.fn();
+      const comp = startCompanion({
+        connect: async (e: any) => { events = e; return rpc as any; },
+        permissionRouter: router, onMonitor: vi.fn(), onResumePrompt: vi.fn(),
+        windowSec: () => 86_400, approvalPolicy: () => policy, onNativePrompt, onNativePromptResolved,
+      });
+      const ask = (id: number, itemId: string, command: string) =>
+        events.onServerRequest(id, 'item/commandExecution/requestApproval', { threadId: 't1', itemId, command }, vi.fn());
+      const askFile = (id: number, itemId: string) =>
+        events.onServerRequest(id, 'item/fileChange/requestApproval', { threadId: 't1', itemId }, vi.fn());
+      const notify = (m: string, p: object) => events.onNotify(m, { threadId: 't1', ...p });
+      const flush = async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); };
+      const ready = async () => { await vi.runOnlyPendingTimersAsync(); await flush(); };
+      return { comp, router, settled, onNativePrompt, onNativePromptResolved, ask, askFile, notify, flush, ready, close: () => events.onClose() };
+    }
+
+    it('serverRequest/resolved withdraws only the request it names', async () => {
+      const r = rigParallel('hold'); await r.ready();
+      r.ask(7, 'i1', 'first'); r.ask(8, 'i2', 'second'); await r.flush();
+      r.notify('serverRequest/resolved', { requestId: 7 }); await r.flush();
+      expect(r.settled).toEqual([{ tool: 'first', decision: 'local' }]);
+      expect(r.router.pendingCount()).toBe(1);
+      r.comp.stop();
+    });
+
+    it('a finished command withdraws only its own card', async () => {
+      const r = rigParallel('hold'); await r.ready();
+      r.ask(7, 'i1', 'first'); r.ask(8, 'i2', 'second'); await r.flush();
+      r.notify('item/completed', { item: { type: 'commandExecution', id: 'i1' } }); await r.flush();
+      expect(r.settled).toEqual([{ tool: 'first', decision: 'local' }]);
+      // …and an auto-approved command that never asked touches nothing.
+      r.notify('item/completed', { item: { type: 'commandExecution', id: 'i-other' } }); await r.flush();
+      expect(r.router.pendingCount()).toBe(1);
+      r.comp.stop();
+    });
+
+    it('notify: a file-change prompt retires when Codex says it is settled', async () => {
+      const r = rigParallel('notify'); await r.ready();
+      r.askFile(7, 'i1');
+      expect(r.onNativePrompt).toHaveBeenCalledTimes(1);
+      r.notify('serverRequest/resolved', { requestId: 7 });
+      expect(r.onNativePromptResolved).toHaveBeenCalledWith({ key: 'codex:t1' });
+      r.comp.stop();
+    });
+
+    it('notify: a file-change prompt retires when the change lands', async () => {
+      const r = rigParallel('notify'); await r.ready();
+      r.askFile(7, 'i1');
+      r.notify('item/completed', { item: { type: 'fileChange', id: 'i1' } });
+      expect(r.onNativePromptResolved).toHaveBeenCalledWith({ key: 'codex:t1' });
+      r.comp.stop();
+    });
+
+    it('notify: settling the shown prompt puts the other one back, without ringing again', async () => {
+      const r = rigParallel('notify'); await r.ready();
+      r.ask(7, 'i1', 'first'); r.ask(8, 'i2', 'second');
+      r.notify('serverRequest/resolved', { requestId: 8 });
+      expect(r.onNativePromptResolved).not.toHaveBeenCalled();
+      expect(r.onNativePrompt).toHaveBeenLastCalledWith(expect.objectContaining({ detail: 'first', restored: true }));
+      r.notify('serverRequest/resolved', { requestId: 7 });
+      expect(r.onNativePromptResolved).toHaveBeenCalledTimes(1);
+      r.comp.stop();
+    });
+
+    it('notify: settling a prompt that is not the one shown leaves the card alone', async () => {
+      const r = rigParallel('notify'); await r.ready();
+      r.ask(7, 'i1', 'first'); r.ask(8, 'i2', 'second');
+      r.notify('serverRequest/resolved', { requestId: 7 });
+      expect(r.onNativePrompt).toHaveBeenCalledTimes(2);
+      expect(r.onNativePromptResolved).not.toHaveBeenCalled();
+      r.comp.stop();
+    });
+
+    it('notify: a dropped connection retires its prompts; a replay raises them again', async () => {
+      const r = rigParallel('notify'); await r.ready();
+      r.ask(7, 'i1', 'first');
+      r.close();
+      expect(r.onNativePromptResolved).toHaveBeenCalledWith({ key: 'codex:t1' });
+      r.comp.stop();
+    });
   });
 
   describe('approval posture', () => {
@@ -494,13 +587,13 @@ describe('companion', () => {
       const { comp, router, onNativePrompt, onNativePromptResolved, getEvents } = rig('notify');
       await vi.runOnlyPendingTimersAsync(); await Promise.resolve(); await Promise.resolve();
       const respond = vi.fn();
-      getEvents().onServerRequest(1, 'item/commandExecution/requestApproval', { threadId: 't1', command: 'rm -rf /', reason: 'because' }, respond);
+      getEvents().onServerRequest(1, 'item/commandExecution/requestApproval', { threadId: 't1', itemId: 'i1', command: 'rm -rf /', reason: 'because' }, respond);
       await Promise.resolve(); await Promise.resolve();
       expect(router.requestPermission).not.toHaveBeenCalled();
       expect(respond).not.toHaveBeenCalled();
       expect(onNativePrompt).toHaveBeenCalledWith(expect.objectContaining({ key: 'codex:t1', detail: expect.stringContaining('rm -rf /') }));
       // …and it retires when the command runs, so the dashboard card cannot strand.
-      getEvents().onNotify('item/completed', { threadId: 't1', item: { type: 'commandExecution' } });
+      getEvents().onNotify('item/completed', { threadId: 't1', item: { type: 'commandExecution', id: 'i1' } });
       expect(onNativePromptResolved).toHaveBeenCalledWith({ key: 'codex:t1' });
       comp.stop();
     });

@@ -1140,8 +1140,8 @@ export async function bootstrapDaemon(opts: BootstrapOpts): Promise<DaemonHandle
       // holding: the machine and the dashboard, never IM — a phone cannot
       // answer a terminal prompt, so that message would be pure anxiety with
       // no exit.
-      onNativePrompt: ({ key, cwd, detail }) => {
-        deliver({ key, label: sessionLabel(key), kind: 'localPrompt', detail });
+      onNativePrompt: ({ key, cwd, detail, restored }) => {
+        if (!restored) deliver({ key, label: sessionLabel(key), kind: 'localPrompt', detail });
         events.broadcast({ type: 'session-upsert', session: sessions.upsert({ key, cwd, status: 'waiting-approval', pending: { requestId: `local:${key}`, title: 'Permission needed', body: detail, local: true, seenAt: Date.now() } }) });
       },
       onNativePromptResolved: ({ key }) => {

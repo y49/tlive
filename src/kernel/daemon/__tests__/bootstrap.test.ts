@@ -473,6 +473,31 @@ describe('local-answer cancel + Stop fast-null (integration)', () => {
     expect(respond).not.toHaveBeenCalled();                   // and nothing answered for you
   });
 
+  it('settling one of two Codex prompts repaints the other without ringing again', async () => {
+    writeFileSync(join(tmp, 'config.json'), JSON.stringify({ web: { enabled: false }, mode: 'notify' }));
+    let events: CodexRpcEvents | undefined;
+    const rings: string[] = [];
+    h = await bootstrapDaemon({
+      home: tmp,
+      onLog: (msg) => { if (msg === 'desktop.notify') rings.push(msg); },
+      ensureAppServer: async (o: any) => { o.onStateChange?.('running'); return { adopted: true, stop: () => {} }; },
+      connectCodex: async (e) => { events = e; return { call: async () => ({ data: [] }), notify: () => {}, close: () => {} }; },
+    });
+    await until(() => { expect(events).toBeDefined(); });
+    const shown = async () => {
+      const r = await request({ kind: 'session.list' }, { socketPath: daemonSocketPath(tmp), timeoutMs: 2000 });
+      return r.kind === 'session.list' ? r.sessions.find((s) => s.id === 'codex:T9')?.pending?.body : undefined;
+    };
+    events!.onServerRequest(1, 'item/commandExecution/requestApproval', { threadId: 'T9', itemId: 'i1', command: 'first' }, vi.fn());
+    events!.onServerRequest(2, 'item/commandExecution/requestApproval', { threadId: 'T9', itemId: 'i2', command: 'second' }, vi.fn());
+    expect(await shown()).toBe('second');
+    events!.onNotify('serverRequest/resolved', { threadId: 'T9', requestId: 2 });
+    expect(await shown()).toBe('first');
+    expect(rings).toHaveLength(2);
+    events!.onNotify('serverRequest/resolved', { threadId: 'T9', requestId: 1 });
+    expect(await shown()).toBeUndefined();
+  });
+
   it('a failed Codex turn reaches IM through the real wiring, not a stand-in', async () => {
     // Everything below this line was previously covered only with an injected
     // reportFailure, i.e. the assertion stopped exactly where the hand-written

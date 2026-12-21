@@ -168,6 +168,18 @@ describe('PermissionRouter web-only gate + cancel + per-request timeout', () => 
     expect(resolved).toEqual([{ requestId: rid, decision: 'local' }]);
   });
 
+  it('cancel({nativeId}) releases that one request and never a sibling', async () => {
+    const r = new PermissionRouter(base());
+    const p1 = r.requestPermission({ key: '/w', cwd: '/w', toolName: 'Bash', input: {}, nativeId: 1 });
+    const p2 = r.requestPermission({ key: '/w', cwd: '/w', toolName: 'Bash', input: {}, nativeId: 2 });
+    // No id on the entry is a non-match here, NOT the wildcard sessionId is:
+    // the caller named one request, so anything else is somebody else's.
+    const p3 = r.requestPermission({ key: '/w', cwd: '/w', toolName: 'Bash', input: {} });
+    expect(r.cancel({ key: '/w', nativeId: 1 })).toBe(1);
+    expect((await p1).decision).toBe('local');
+    expect(r.cancel({ key: '/w' })).toBe(2);
+    await Promise.all([p2, p3]);
+  });
   it('cancel({key}) without toolName sweeps all pending for the key', async () => {
     const r = new PermissionRouter(base({ configuredChats: () => [], hasWebClients: () => true }));
     const p1 = r.requestPermission({ key: '/w', cwd: '/w', toolName: 'Bash', input: {} });

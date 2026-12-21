@@ -46,8 +46,10 @@ export interface CompanionDeps {
   approvalPolicy?: () => ApprovalPolicy;
   /** `notify` posture: a native prompt is waiting at the terminal. Same
    *  surfaces the Claude Code path uses for this — the machine and the
-   *  dashboard, never IM, because a phone cannot answer a terminal dialog. */
-  onNativePrompt?: (p: { key: string; cwd: string; detail: string }) => void;
+   *  dashboard, never IM, because a phone cannot answer a terminal dialog.
+   *  `restored`: not a new prompt — an earlier one is on top again because the
+   *  one shown was settled. Repaint the card, do not ring. */
+  onNativePrompt?: (p: { key: string; cwd: string; detail: string; restored?: true }) => void;
   /** …and it is over, so the dashboard's read-only card cannot strand. */
   onNativePromptResolved?: (p: { key: string }) => void;
   log?: (msg: string) => void;
@@ -119,10 +121,14 @@ export function startCompanion(deps: CompanionDeps): Companion {
    *  `turn/completed` alone can never say why. Retryable errors are excluded at
    *  the recording site — see the `error` handler. */
   const lastErrors = new Map<string, string>();
-  /** Threads with an outstanding NATIVE prompt we merely pointed at. Only the
-   *  `notify` posture puts anything here; it exists so the dashboard card is
-   *  retired by the same events that would have released a held card. */
-  const nativePrompts = new Set<string>();
+  /** Approval requests still open on the CURRENT connection, by the app-server's
+   *  request id. One thread can have several at once, and every event that ends
+   *  one names it (`requestId`, or the `itemId` it was asked for) — so it is
+   *  retired by that id, never by "whatever this thread has open".
+   *  `nativeDetail` present = we hold nothing and merely pointed at the terminal
+   *  (`notify` posture); absent = the router holds a card for it. */
+  interface OpenApproval { threadId: string; itemId?: string; nativeDetail?: string }
+  const openApprovals = new Map<string | number, OpenApproval>();
   // Threads we've already (attempted to) resume on the current connection.
   // Cleared on disconnect — a reconnect doesn't preserve app-server subscriptions.
   let resumed = new Set<string>();
@@ -293,8 +299,38 @@ export function startCompanion(deps: CompanionDeps): Companion {
     startPolling();
   }
 
-  function retireNativePrompt(threadId: string): void {
-    if (nativePrompts.delete(threadId)) deps.onNativePromptResolved?.({ key: threadKey(threadId) });
+  /** The terminal prompts of one thread, oldest first. The dashboard has one slot
+   *  per session, so the LAST of these is the one on show. */
+  const nativeDetails = (threadId: string): string[] =>
+    [...openApprovals.values()].flatMap((a) => (a.threadId === threadId && a.nativeDetail !== undefined ? [a.nativeDetail] : []));
+
+  function noteNativePrompt(id: string | number, threadId: string, itemId: string | undefined, detail: string): void {
+    openApprovals.set(id, { threadId, itemId, nativeDetail: detail });
+    deps.onNativePrompt?.({ key: threadKey(threadId), cwd: cwdOf(threadId), detail });
+  }
+
+  /** One request is over, whoever settled it. */
+  function retireApproval(id: string | number): void {
+    const a = openApprovals.get(id);
+    if (!a) return;
+    const key = threadKey(a.threadId);
+    if (a.nativeDetail === undefined) {
+      // The entry itself goes when requestPermission settles.
+      deps.permissionRouter.cancel({ key, nativeId: id });
+      return;
+    }
+    const shown = [...openApprovals].filter(([, o]) => o.threadId === a.threadId && o.nativeDetail !== undefined).at(-1)?.[0];
+    openApprovals.delete(id);
+    const left = nativeDetails(a.threadId).at(-1);
+    if (left === undefined) deps.onNativePromptResolved?.({ key });
+    else if (shown === id) deps.onNativePrompt?.({ key, cwd: cwdOf(a.threadId), detail: left, restored: true });
+  }
+
+  /** Every terminal prompt of a thread is over at once. */
+  function retireNativePrompts(threadId: string): void {
+    if (!nativeDetails(threadId).length) return;
+    for (const [id, a] of openApprovals) if (a.threadId === threadId && a.nativeDetail !== undefined) openApprovals.delete(id);
+    deps.onNativePromptResolved?.({ key: threadKey(threadId) });
   }
 
   function handleNotify(method: string, params: unknown): void {
@@ -355,9 +391,10 @@ export function startCompanion(deps: CompanionDeps): Companion {
     if (method === 'item/completed') {
       const threadId = (p.threadId as string | undefined) ?? '';
       const item = (p.item ?? {}) as Record<string, unknown>;
-      if (threadId && item.type === 'commandExecution') {
-        deps.permissionRouter.cancel({ key: threadKey(threadId), toolName: 'Bash', sessionId: threadId });
-        retireNativePrompt(threadId);
+      // The item an approval was for has run (or been refused), so that approval
+      // is over. Several can belong to one item (zsh-exec-bridge subcommands).
+      if (threadId && (item.type === 'commandExecution' || item.type === 'fileChange') && typeof item.id === 'string') {
+        for (const [id, a] of openApprovals) if (a.threadId === threadId && a.itemId === item.id) retireApproval(id);
       }
       if (threadId && item.type === 'agentMessage') {
         // An empty agentMessage must not clobber the previous real one — the
@@ -372,7 +409,7 @@ export function startCompanion(deps: CompanionDeps): Companion {
       const threadId = (p.threadId as string | undefined) ?? '';
       if (threadId) {
         deps.permissionRouter.cancel({ key: threadKey(threadId) });
-        retireNativePrompt(threadId);
+        retireNativePrompts(threadId);
         const key = threadKey(threadId);
         const lastMessage = lastMessages.get(threadId);
         const { outcome, errorMessage } = resolveOutcome(p.turn, lastErrors.get(threadId));
@@ -406,8 +443,7 @@ export function startCompanion(deps: CompanionDeps): Companion {
       // The terminal answering used to be INFERRED from item/completed; this
       // is the event that says so, and it also fires when the app-server
       // cancels a thread's requests on shutdown.
-      const threadId = (p.threadId as string | undefined) ?? '';
-      if (threadId) deps.permissionRouter.cancel({ key: threadKey(threadId) });
+      retireApproval(p.requestId as string | number);
       return;
     }
     if (method === 'thread/closed' || method === 'thread/archived') {
@@ -429,6 +465,7 @@ export function startCompanion(deps: CompanionDeps): Companion {
         const key = threadKey(threadId);
         const cwd = cwdOf(threadId);
         deps.permissionRouter.cancel({ key });
+        retireNativePrompts(threadId);
         lastMessages.delete(threadId);
         lastErrors.delete(threadId);
         lastHeard.delete(threadId);
@@ -443,8 +480,9 @@ export function startCompanion(deps: CompanionDeps): Companion {
     }
   }
 
-  function handleServerRequest(_id: number | string, method: string, params: unknown, respond: (result: unknown) => void): void {
+  function handleServerRequest(id: number | string, method: string, params: unknown, respond: (result: unknown) => void): void {
     const p = (params ?? {}) as Record<string, unknown>;
+    const itemId = typeof p.itemId === 'string' ? p.itemId : undefined;
     if (method === 'item/commandExecution/requestApproval') {
       const threadId = (p.threadId as string | undefined) ?? '';
       const command = p.command;
@@ -456,10 +494,11 @@ export function startCompanion(deps: CompanionDeps): Companion {
       // what "as if tlive were not installed" means here.
       if (policy === 'ignore') return;
       if (policy === 'notify') {
-        nativePrompts.add(threadId);
-        deps.onNativePrompt?.({ key: threadKey(threadId), cwd: cwdOf(threadId), detail: describeCommand(command, reason) });
+        noteNativePrompt(id, threadId, itemId, describeCommand(command, reason));
         return;
       }
+      const open: OpenApproval = { threadId, itemId };
+      openApprovals.set(id, open);
       let abandon: (() => void) | undefined;
       void deps.permissionRouter
         .requestPermission({
@@ -475,6 +514,7 @@ export function startCompanion(deps: CompanionDeps): Companion {
           input: { command, cwd, reason },
           timeoutSec: deps.windowSec(),
           sessionId: threadId,
+          nativeId: id,
           onAbandoned: (cb) => { abandon = cb; abandonOnDisconnect.add(cb); },
         })
         .then((r) => {
@@ -487,7 +527,11 @@ export function startCompanion(deps: CompanionDeps): Companion {
           log(`approval request failed: ${msg}`);
           // Never respond — approval stays pending, native prompt still governs.
         })
-        .finally(() => { if (abandon) abandonOnDisconnect.delete(abandon); });
+        .finally(() => {
+          if (abandon) abandonOnDisconnect.delete(abandon);
+          // A replay reuses the id: only ever drop our own entry.
+          if (openApprovals.get(id) === open) openApprovals.delete(id);
+        });
       return;
     }
     // The second approval kind, and the one tlive answered for the first time
@@ -503,9 +547,8 @@ export function startCompanion(deps: CompanionDeps): Companion {
     // button, `cancel` a fourth that also stops the turn.
     if (method === 'item/fileChange/requestApproval') {
       const threadId = (p.threadId as string | undefined) ?? '';
-      const itemId = (p.itemId as string | undefined) ?? '';
       const reason = typeof p.reason === 'string' ? p.reason : undefined;
-      const changes = itemChanges.get(itemId);
+      const changes = itemId ? itemChanges.get(itemId) : undefined;
       const patch = changes?.length
         ? changes.map((c) => {
             const path = typeof c.path === 'string' ? c.path : '(unknown path)';
@@ -530,9 +573,11 @@ export function startCompanion(deps: CompanionDeps): Companion {
       const policy = deps.approvalPolicy?.() ?? 'hold';
       if (policy === 'ignore') return;
       if (policy === 'notify') {
-        deps.onNativePrompt?.({ key: threadKey(threadId), cwd: cwdOf(threadId), detail: summarizeToolCall('apply_patch', { command: patch }) });
+        noteNativePrompt(id, threadId, itemId, summarizeToolCall('apply_patch', { command: patch }));
         return;
       }
+      const open: OpenApproval = { threadId, itemId };
+      openApprovals.set(id, open);
       let abandon: (() => void) | undefined;
       void deps.permissionRouter
         .requestPermission({
@@ -542,6 +587,7 @@ export function startCompanion(deps: CompanionDeps): Companion {
           input: { command: patch, ...(reason ? { reason } : {}) },
           timeoutSec: deps.windowSec(),
           sessionId: threadId,
+          nativeId: id,
           onAbandoned: (cb) => { abandon = cb; abandonOnDisconnect.add(cb); },
         })
         .then((r) => {
@@ -552,7 +598,11 @@ export function startCompanion(deps: CompanionDeps): Companion {
         .catch((err: unknown) => {
           log(`file-change approval failed: ${err instanceof Error ? err.message : String(err)}`);
         })
-        .finally(() => { if (abandon) abandonOnDisconnect.delete(abandon); });
+        .finally(() => {
+          if (abandon) abandonOnDisconnect.delete(abandon);
+          // A replay reuses the id: only ever drop our own entry.
+          if (openApprovals.get(id) === open) openApprovals.delete(id);
+        });
       return;
     }
     // `item/tool/requestUserInput`, in full: it is a server REQUEST, declared in
@@ -594,6 +644,10 @@ export function startCompanion(deps: CompanionDeps): Companion {
         // lost its requester.
         for (const cb of abandonOnDisconnect) cb();
         abandonOnDisconnect = new Set();
+        // Same for the ones we only pointed at. If the terminal still has one,
+        // resubscribing replays it and it is noted afresh.
+        for (const threadId of new Set([...openApprovals.values()].map((a) => a.threadId))) retireNativePrompts(threadId);
+        openApprovals.clear();
         if (!stopped) scheduleReconnect();
       },
     };
