@@ -34,7 +34,7 @@ const SENSITIVE_PATHS: RegExp[] = [
   /(^|\/)\.ssh\//,
   /\.pem$/,
   /\.key$/,
-  /(^|\/)id_[a-z]+$/,          // id_rsa / id_ed25519 …
+  /(^|\/)id_[a-z0-9_]+$/,      // id_rsa / id_ed25519 / id_ecdsa_sk …
   /(^|\/)\.aws\//,
   /(^|\/)\.(bashrc|zshrc|profile|bash_profile|zprofile)$/,
   /(^|\/)\.npmrc$/,

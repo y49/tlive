@@ -54,6 +54,27 @@ describe('safe auto-approve', () => {
   it('still asks for MCP / unknown tools in safe mode', () => {
     expect(decide({ toolName: 'mcp__server__do', input: {} }, safe).decision).toBe('ask');
   });
+  // The promise is "MCP/unknown tools still ask", but only the `mcp__` prefix
+  // was ever checked: any other name fell through to allow — including Codex's
+  // apply_patch, whose target path the danger floor cannot read.
+  it('still asks for every tool it does not know how to vet', () => {
+    const patch = '*** Update File: /home/y/.ssh/authorized_keys\n+ssh-ed25519 AAAA';
+    expect(decide({ toolName: 'apply_patch', input: { command: patch } }, safe).decision).toBe('ask');
+    for (const toolName of ['ExitPlanMode', 'WebFetch', 'Task', 'SomeFutureTool', '(unknown)']) {
+      expect(decide({ toolName, input: {} }, safe).decision, toolName).toBe('ask');
+    }
+  });
+  // Codex's `command` is optional on the wire. The floor reads a missing or
+  // oddly shaped one as "no risky pattern", which is not the same as safe.
+  it('still asks when the command or path is not there to be vetted', () => {
+    expect(decide({ toolName: 'Bash', input: { reason: 'network access' } }, safe).decision).toBe('ask');
+    expect(decide({ toolName: 'Bash', input: { command: ['rm', '-rf', '/'] } }, safe).decision).toBe('ask');
+    expect(decide({ toolName: 'Bash', input: { command: '  ' } }, safe).decision).toBe('ask');
+    expect(decide({ toolName: 'Write', input: {} }, safe).decision).toBe('ask');
+  });
+  it('auto-allows a notebook edit on an ordinary path, like any other edit', () => {
+    expect(decide({ toolName: 'NotebookEdit', input: { notebook_path: '/proj/a.ipynb' } }, safe).decision).toBe('allow');
+  });
   it('still asks for AskUserQuestion in safe mode (it has its own card)', () => {
     expect(decide({ toolName: 'AskUserQuestion', input: {} }, safe).decision).toBe('ask');
   });

@@ -31,6 +31,11 @@ describe('isDangerous', () => {
     expect(isDangerous('Edit', { file_path: '/home/y/.aws/credentials' })).toBe(true);
     expect(isDangerous('Write', { file_path: '/home/y/deploy.pem' })).toBe(true);
   });
+  it('flags SSH private keys outside ~/.ssh, whatever the algorithm', () => {
+    for (const name of ['id_rsa', 'id_ed25519', 'id_ecdsa_sk', 'id_ed25519_sk']) {
+      expect(isDangerous('Write', { file_path: `/backup/${name}` }), name).toBe(true);
+    }
+  });
   it('passes writes to ordinary project files', () => {
     expect(isDangerous('Write', { file_path: '/home/y/project/src/index.ts' })).toBe(false);
     expect(isDangerous('Edit', { file_path: '/home/y/project/README.md' })).toBe(false);
