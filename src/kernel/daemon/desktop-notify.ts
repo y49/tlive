@@ -140,7 +140,11 @@ const WIN_APP_ID = String.raw`{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowe
  *  slot any more. */
 function win32NotifyScript(title: string, body: string): string {
   const esc = (v: string): string =>
-    v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+    v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+      // Not just ASCII ': PowerShell also accepts U+2018..U+201B as single-quote
+      // delimiters, so a curly apostrophe in agent output would end the literal
+      // below and run the rest of the text as code.
+      .replace(/['\u2018-\u201b]/g, (c) => `&#${c.charCodeAt(0)};`);
   return [
     `[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null`,
     `$xml = New-Object Windows.Data.Xml.Dom.XmlDocument`,
