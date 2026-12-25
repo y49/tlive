@@ -23,8 +23,8 @@
 // - win32: PowerShell WinRT toast — one Show() per notification.
 // - darwin: osascript `display notification` — one call per notification.
 // Missing binary anywhere → silent no-op — the card and dashboard remain the
-// canonical channels. win32/darwin paths are spec-derived, not yet verified
-// on real hardware.
+// canonical channels. The darwin path is spec-derived, not yet verified on
+// real hardware.
 
 import { spawn } from 'node:child_process';
 import { commandOnPath } from '../integrations/hooks-cleanup.js';
@@ -37,7 +37,10 @@ export type Spawner = (cmd: string, args: string[]) => Promise<void>;
 const defaultSpawner: Spawner = (cmd, args) =>
   new Promise((resolve) => {
     try {
-      const c = spawn(cmd, args, { stdio: 'ignore' });
+      // windowsHide: the daemon runs without a console, so on Windows each
+      // PowerShell child would otherwise open its own window for about a second
+      // and take keyboard focus; `-WindowStyle Hidden` only applies after that.
+      const c = spawn(cmd, args, { stdio: 'ignore', windowsHide: true });
       c.on('error', () => resolve());
       c.on('close', () => resolve());
     } catch { resolve(); }
@@ -132,7 +135,7 @@ function darwinNotifier(sp: Spawner): DesktopNotifier {
 
 /** Windows 10/11: WinRT toast via PowerShell (no modules needed). The
  *  well-known PowerShell AppId is used because unregistered AppIds may not
- *  render toasts. Spec-derived — pending real-hardware verification. */
+ *  render toasts. */
 const WIN_APP_ID = String.raw`{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe`;
 
 /** One toast per waiting thing. No Tag, Group, History.Remove or
@@ -147,6 +150,9 @@ function win32NotifyScript(title: string, body: string): string {
       .replace(/['\u2018-\u201b]/g, (c) => `&#${c.charCodeAt(0)};`);
   return [
     `[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null`,
+    // Each WinRT type has to be named with its ContentType once before use;
+    // loading the notification manager does not bring the XML type with it.
+    `[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType = WindowsRuntime] | Out-Null`,
     `$xml = New-Object Windows.Data.Xml.Dom.XmlDocument`,
     `$xml.LoadXml('<toast><visual><binding template="ToastGeneric"><text>${esc(title)}</text><text>${esc(body)}</text></binding></visual></toast>')`,
     `$t = [Windows.UI.Notifications.ToastNotification]::new($xml)`,
