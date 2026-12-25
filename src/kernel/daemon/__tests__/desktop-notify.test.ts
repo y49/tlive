@@ -161,6 +161,19 @@ describe('notify — one notification per waiting thing', () => {
     expect(script).not.toContain('$t.Tag');
   });
 
+  it('win32: no character PowerShell reads as a single quote survives from title or body', async () => {
+    const n = createDesktopNotifier({ platform: 'win32', hasCmd: () => true, spawner });
+    // U+2018..U+201B close a '...' literal in PowerShell exactly like ASCII '.
+    await n.notify("t'\u2018\u2019\u201a\u201b", "\u2019);calc;#'\u2018\u201a\u201b");
+    const script = calls[0]!.args.at(-1)!;
+    expect(script).not.toMatch(/[\u2018-\u201b]/);
+    // Only the script's own delimiters remain: LoadXml('...') and the AppId.
+    expect(script.match(/'/g)).toHaveLength(4);
+    // Encoded, not dropped: the toast still shows the original text.
+    expect(script).toContain('<text>t&#39;&#8216;&#8217;&#8218;&#8219;</text>');
+    expect(script).toContain('<text>&#8217;);calc;#&#39;&#8216;&#8218;&#8219;</text>');
+  });
+
   it('a missing backend is a silent no-op, on every platform', async () => {
     for (const platform of ['linux', 'darwin', 'win32'] as const) {
       const n = createDesktopNotifier({ platform, hasCmd: () => false, spawner });
