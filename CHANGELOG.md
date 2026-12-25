@@ -1,5 +1,12 @@
 # Changelog
 
+## [5.3.6](https://github.com/y49/tlive/compare/v5.3.5...v5.3.6) (2026-12-25)
+
+
+### Bug Fixes
+
+* **desktop:** make Windows toasts appear, without flashing a console window ([#117](https://github.com/y49/tlive/issues/117)) ([1cb8c8b](https://github.com/y49/tlive/commit/1cb8c8bfbae94ddd8eb870bb169082299b5304dd))
+
 ## [5.3.5](https://github.com/y49/tlive/compare/v5.3.4...v5.3.5) (2026-12-25)
 
 
