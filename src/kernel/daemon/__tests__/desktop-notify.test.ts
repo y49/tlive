@@ -174,11 +174,42 @@ describe('notify — one notification per waiting thing', () => {
     expect(script).toContain('<text>&#8217;);calc;#&#39;&#8216;&#8218;&#8219;</text>');
   });
 
+  it('win32: loads every WinRT type before the statement that first uses it', async () => {
+    const n = createDesktopNotifier({ platform: 'win32', hasCmd: () => true, spawner });
+    await n.notify('t', 'b');
+    const script = calls[0]!.args.at(-1)!;
+    // Windows PowerShell resolves a WinRT type only once it has been named with
+    // its ContentType. Without that, New-Object fails and no toast ever shows.
+    const load = script.indexOf('[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType = WindowsRuntime]');
+    expect(load).toBeGreaterThanOrEqual(0);
+    expect(load).toBeLessThan(script.indexOf('New-Object Windows.Data.Xml.Dom.XmlDocument'));
+  });
+
   it('a missing backend is a silent no-op, on every platform', async () => {
     for (const platform of ['linux', 'darwin', 'win32'] as const) {
       const n = createDesktopNotifier({ platform, hasCmd: () => false, spawner });
       await n.notify('t', 'b');
     }
     expect(calls).toHaveLength(0);
+  });
+});
+
+describe('default spawner', () => {
+  it('hides the child window — the daemon has no console, so PowerShell would open one and take focus', async () => {
+    const spawn = vi.fn(() => ({ on: (ev: string, cb: () => void) => { if (ev === 'close') cb(); } }));
+    vi.resetModules();
+    vi.doMock('node:child_process', async (orig) => ({ ...(await orig<typeof import('node:child_process')>()), spawn }));
+    // The factory is a no-op under vitest unless a spawner is injected; the
+    // default one is the subject here, and `spawn` above is a mock.
+    vi.stubEnv('VITEST', '');
+    try {
+      const { createDesktopNotifier: create } = await import('../desktop-notify.js');
+      await create({ platform: 'win32', hasCmd: () => true }).notify('t', 'b');
+      expect(spawn).toHaveBeenCalledWith('powershell', expect.any(Array), expect.objectContaining({ windowsHide: true }));
+    } finally {
+      vi.unstubAllEnvs();
+      vi.doUnmock('node:child_process');
+      vi.resetModules();
+    }
   });
 });
