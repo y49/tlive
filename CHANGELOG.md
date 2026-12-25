@@ -1,5 +1,12 @@
 # Changelog
 
+## [5.3.5](https://github.com/y49/tlive/compare/v5.3.4...v5.3.5) (2026-12-25)
+
+
+### Bug Fixes
+
+* **desktop:** escape every PowerShell single-quote variant in Windows toasts ([#115](https://github.com/y49/tlive/issues/115)) ([9c08bc7](https://github.com/y49/tlive/commit/9c08bc7df6e9084896486697e15afa9cd7157a54))
+
 ## [5.3.4](https://github.com/y49/tlive/compare/v5.3.3...v5.3.4) (2026-12-21)
 
 
